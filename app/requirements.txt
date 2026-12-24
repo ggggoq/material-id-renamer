@@ -1,0 +1,5 @@
+# Windows / Python 3.13；构建环境安装，用户无需安装 Python。
+pywebview==6.2.1
+pythonnet==3.2.1
+clr_loader==0.3.1
+pyinstaller>=6.0,<7

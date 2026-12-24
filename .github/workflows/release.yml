@@ -1,0 +1,96 @@
+name: 发布 Windows 桌面工具
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '发布标签（留空自动读取 APP_VERSION，例如 v2.0.1）'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: 'utf-8'
+
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: 安装运行与构建依赖
+        run: |
+          python -m pip install -r app/requirements.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: 验证发布版本
+        id: version
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
+        run: |
+          $version = python -c "from app.constants import APP_VERSION; print(APP_VERSION)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tag = $env:GITHUB_REF_NAME
+          } elseif ($env:REQUESTED_TAG -and $env:REQUESTED_TAG.Trim()) {
+            $tag = $env:REQUESTED_TAG.Trim()
+          } else {
+            $tag = "v$version"
+          }
+          if (-not $tag.StartsWith('v')) { throw '标签必须以 v 开头' }
+          $env:VALIDATED_TAG = $tag
+          python -c "import os; from app.updater import _parse_version; _parse_version(os.environ['VALIDATED_TAG'])"
+          if ($LASTEXITCODE -ne 0) { throw '标签不符合应用同源 SemVer 规则' }
+          if ($tag.Substring(1) -ne $version) { throw "标签 $tag 与 APP_VERSION $version 不一致" }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+      - name: 运行稳定无头单元测试（不启动 Tk 或 WebView2）
+        run: |
+          python -m unittest -v app.tests.test_core app.tests.test_v2.V2Tests app.tests.test_updater app.tests.test_web_api
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: 构建单文件与 SHA256
+        env:
+          PYINSTALLER_WORK_DIR: ${{ runner.temp }}/material_id_renamer_build
+        run: |
+          python app/build_exe.py --sha256
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "import hashlib,pathlib,struct; p=pathlib.Path('素材id命名工具.exe'); b=p.read_bytes(); pe=struct.unpack_from('<I',b,60)[0]; assert b[:2]==b'MZ' and b[pe:pe+4]==b'PE\0\0'; assert struct.unpack_from('<H',b,pe+24+68)[0]==2; expected=hashlib.sha256(b).hexdigest()+'  '+p.name+'\n'; assert p.with_name(p.name+'.sha256').read_text(encoding='utf-8')==expected; print(expected)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item -LiteralPath '素材id命名工具.exe' -Destination 'material-id-renamer.exe'
+          python -c "import hashlib,pathlib; p=pathlib.Path('material-id-renamer.exe'); digest=hashlib.sha256(p.read_bytes()).hexdigest(); p.with_name(p.name+'.sha256').write_text(digest+'  '+p.name+'\n',encoding='utf-8'); print(digest+'  '+p.name)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: 创建或更新 GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          $checksum = Get-Content -Raw -Encoding utf8 'material-id-renamer.exe.sha256'
+          $notes = "## 素材 ID 命名工具 $env:RELEASE_TAG`n`nWindows 桌面工具，支持视频、单图与整套图片唯一 ID 命名。`n`n下载 EXE 即可运行，需要 Microsoft Edge WebView2 Runtime。`n`n### SHA256`n`n$checksum"
+          $notesPath = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          [IO.File]::WriteAllText($notesPath, $notes, [Text.UTF8Encoding]::new($false))
+          gh release view "$env:RELEASE_TAG" --repo "$env:GITHUB_REPOSITORY" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release edit "$env:RELEASE_TAG" --repo "$env:GITHUB_REPOSITORY" --notes-file "$notesPath"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release upload "$env:RELEASE_TAG" 'material-id-renamer.exe#素材id命名工具.exe' 'material-id-renamer.exe.sha256#素材id命名工具.exe.sha256' --clobber --repo "$env:GITHUB_REPOSITORY"
+          } else {
+            $releaseOptions = @()
+            if ($env:RELEASE_TAG.Contains('-')) { $releaseOptions += '--prerelease' }
+            gh release create "$env:RELEASE_TAG" 'material-id-renamer.exe#素材id命名工具.exe' 'material-id-renamer.exe.sha256#素材id命名工具.exe.sha256' --target "$env:GITHUB_SHA" --title "素材 ID 命名工具 $env:RELEASE_TAG" --notes-file "$notesPath" --repo "$env:GITHUB_REPOSITORY" @releaseOptions
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

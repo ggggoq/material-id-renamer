@@ -1,0 +1,40 @@
+# 私有数据和锁文件：原件仅保留在本机
+*.xlsx
+*.xls
+*.csv
+~$*
+config.json
+history.json
+ledger.json
+*.log
+*.lock
+*.bak
+*.tmp
+.env
+.env.*
+
+# 二进制成品和构建中间文件
+*.exe
+*.exe.sha256
+*.exe.new
+*.spec
+build/
+dist/
+
+# 设计过程和内部证据文档
+ui_demos/
+*DELIVERY_REPORT*.md
+*POLISH_REPORT*.md
+app/RELEASE_NOTES.md
+AGENTS.md
+app/verify_release.py
+app/verify_web_release.py
+app/tests/verify_update_install.py
+
+# Python 与编辑器缓存
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.vscode/
+.idea/

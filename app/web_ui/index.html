@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>素材id命名工具</title>
+<link rel="icon" href="logo.png" />
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+
+<!-- 主界面：方案 1 · 靛蓝浮卡 Bento，由 app.js 按后台 state 渲染 -->
+<div class="app-frame theme-s1" id="app" data-ready="0">
+  <header class="win-chrome">
+    <div class="win-chrome-left">
+      <img src="logo.png" alt="" />
+      <span>素材id命名工具</span>
+    </div>
+  </header>
+  <div class="boot-wrap">
+    <div class="s1-card boot-card" id="bootCard">
+      <div class="boot-dot"></div>
+      <div class="boot-title">正在连接程序后台…</div>
+    </div>
+  </div>
+</div>
+
+<!-- 粘贴多行地址 -->
+<div class="modal-backdrop hidden" id="pasteModal" role="dialog" aria-modal="true" aria-labelledby="pasteTitle">
+  <div class="modal-card">
+    <h3 id="pasteTitle">粘贴视频 / 图片 / 套图文件夹地址</h3>
+    <textarea id="pasteTextarea" spellcheck="false" placeholder="每行一个路径，自动去掉两侧引号，例如：&#10;D:\素材\套图\K261201&#10;D:\成片\K261201_口播.mp4"></textarea>
+    <label class="chk-row modal-chk" id="pasteRecursiveRow">
+      <input type="checkbox" id="pasteRecursive" />
+      文件夹内包含子文件夹
+    </label>
+    <div class="modal-foot">
+      <button class="m-btn" type="button" id="btnCancelPaste">取消</button>
+      <button class="m-btn primary" type="button" id="btnConfirmPaste">识别并加入</button>
+    </div>
+  </div>
+</div>
+
+<!-- 检查更新 -->
+<div class="modal-backdrop hidden" id="updateModal" role="dialog" aria-modal="true" aria-labelledby="updTitle">
+  <div class="modal-card upd-card">
+    <div class="upd-head">
+      <h3 id="updTitle">检查更新（GitHub Releases）</h3>
+      <span class="mono upd-ver" id="updCurrent">当前 v-</span>
+    </div>
+    <div class="upd-repo">
+      <label for="updRepo">发布仓库（owner/repo）</label>
+      <div class="upd-repo-row">
+        <input class="m-inp mono" id="updRepo" spellcheck="false" autocomplete="off" placeholder="例如：owner/repo" />
+        <button class="m-btn primary" type="button" id="btnCheckUpd">保存并检查</button>
+      </div>
+    </div>
+    <div class="upd-body" id="updBody"></div>
+    <div class="modal-foot">
+      <button class="m-btn" type="button" id="btnCloseUpd">关闭</button>
+      <button class="m-btn" type="button" id="btnOpenRel">手动打开 Release</button>
+      <button class="m-btn primary" type="button" id="btnApplyUpd">安装更新</button>
+    </div>
+  </div>
+</div>
+
+<!-- 提示条 -->
+<div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+<script src="app.js"></script>
+</body>
+</html>
