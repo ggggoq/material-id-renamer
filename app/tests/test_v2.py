@@ -19,8 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from app import execute_batch, undo_batch, plan_batch, VideoRequest, to_tsv, export_csv
 from app import executor, folder_ops
 from app.controller import FileRow, Settings, preview_rows
-from app.diagnostics import layout_metrics
 from app.gui import Workbench, enable_dpi_awareness
+from app.tests.hidden_tk_helpers import assert_hidden_structure
 from app.naming import scan_sequences
 from app.parser import inspect_video, parse_paths, normalized_path
 from app.storage import atomic_json
@@ -126,12 +126,16 @@ class V2Tests(unittest.TestCase):
         plans = self.plans([folder, image], same_as_input=False, output_dir=output)
         self.assertEqual([p.sequence for p in plans], [6, 7])
 
-    def test_history_v_and_p_independent_and_100_999(self) -> None:
+    def test_directory_v_and_p_independent_and_100_999(self) -> None:
         video, image = self.asset("video_file"), self.asset("image_file")
         atomic_json(self.history, {"K261201-TM-261224-VA": 99, "K261201-TM-261224-PA": 8})
+        self.asset("video_file", "K261201-TM-261224-VA99.mp4")
+        self.asset("image_file", "K261201-TM-261224-PA08.jpg")
         plans = self.plans([video, image])
         self.assertEqual([p.sequence for p in plans], [100, 9])
         atomic_json(self.history, {"K261201-TM-261224-PA": 999})
+        self.assertEqual(self.plans([image])[0].sequence, 9)
+        self.asset("image_file", "K261201-TM-261224-PA999.jpg")
         with self.assertRaises(ValueError):
             self.plans([image])
 
@@ -214,7 +218,7 @@ class V2Tests(unittest.TestCase):
         for extension in (".mpg", ".mpeg"):
             self.assertEqual(self.plans([self.asset("video_file", "K261201" + extension)])[0].material, "V")
 
-    def test_preview_distinguishes_current_nested_and_history(self) -> None:
+    def test_preview_distinguishes_current_nested_and_ignores_history(self) -> None:
         source = self.asset("image_file")
         output = self.root / "output"
         (output / "nested").mkdir(parents=True)
@@ -227,7 +231,7 @@ class V2Tests(unittest.TestCase):
         self.assertIn("目录已有PA03", next(iter(preview.hints.values())))
         atomic_json(self.history, {"K261201-TM-261224-PA": 5})
         preview = preview_rows([FileRow.from_path(source)], settings)
-        self.assertIn("本机历史已有PA05", next(iter(preview.hints.values())))
+        self.assertIn("目录已有PA03", next(iter(preview.hints.values())))
 
     def test_folder_race_never_overwrites_other_folder(self) -> None:
         source = self.asset("image_folder")
@@ -340,6 +344,8 @@ class MixedGuiTests(unittest.TestCase):
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             self.window.update()
+            self.assertEqual(self.window.state(), "withdrawn", "混合素材回归必须始终隐藏")
+            self.assertFalse(self.window.winfo_ismapped())
             if not self.app.busy and not self.app.preview_pending:
                 self.assertFalse(self.app.runtime_errors)
                 return
@@ -349,7 +355,9 @@ class MixedGuiTests(unittest.TestCase):
     def test_mixed_rows_keep_own_kind_and_nested_import_blocked(self) -> None:
         enable_dpi_awareness()
         self.window = tk.Tk()
+        self.window.withdraw()
         self.app = Workbench(self.window)
+        self.wait()
         video = self.asset("video_file")
         folder = self.asset("image_folder")
         image = self.asset("image_file")
@@ -376,6 +384,7 @@ class MixedGuiTests(unittest.TestCase):
         for scale in (1, 1.25, 1.5):
             os.environ["VIDEO_ID_UI_SCALE"] = str(scale)
             self.window = tk.Tk()
+            self.window.withdraw()
             self.app = Workbench(self.window)
             self.app.material.set("P")
             self.window.geometry(f"{round(1160 * scale)}x{round(660 * scale)}")
@@ -383,11 +392,11 @@ class MixedGuiTests(unittest.TestCase):
                 self.app.image_object.set(kind)
                 self.app.output.set(str(self.root / "output"))
                 self.wait()
-                metrics = layout_metrics(self.app)
-                self.assertTrue(metrics["placeholder_fits"])
-                self.assertTrue(all(c["visible"] and c["within_client"] for c in metrics["controls"].values()), metrics)
-                self.assertTrue(all(metrics["button_text_fits"].values()), metrics)
-                self.assertTrue(self.app.image_options.winfo_ismapped())
+                assert_hidden_structure(self, self.app)
+                self.assertEqual(self.app.current_kind(), kind)
+                expected_label = "添加图片文件夹" if kind == "image_folder" else "导入单张图片"
+                self.assertEqual(self.app.import_files_button.cget("text"), expected_label)
+                self.assertEqual(self.app.image_options.winfo_manager(), "pack")
             self.app.close()
 
 

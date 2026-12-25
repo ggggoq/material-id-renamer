@@ -14,9 +14,9 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from app.controller import FileRow, Settings, clean_path, guess_method, preview_rows
-from app.diagnostics import layout_metrics
 from app.gui import Workbench, centered_geometry, enable_dpi_awareness
 from app.parser import normalized_path
+from app.tests.hidden_tk_helpers import assert_hidden_structure
 
 ROOT = Path(tempfile.gettempdir()) / "test_video_id_gui"
 
@@ -35,6 +35,7 @@ class GuiTests(unittest.TestCase):
         self.env.start()
         enable_dpi_awareness()
         self.root = tk.Tk()
+        self.root.withdraw()
         self.app = Workbench(self.root)
         self.root.update()
 
@@ -53,6 +54,8 @@ class GuiTests(unittest.TestCase):
         deadline = time.monotonic() + 12
         while time.monotonic() < deadline:
             self.root.update()
+            self.assertEqual(self.root.state(), "withdrawn", "兼容 Tk 回归必须始终隐藏")
+            self.assertFalse(self.root.winfo_ismapped())
             if not self.app.busy and not self.app.preview_pending:
                 self.root.update()
                 self.assertEqual(self.app.runtime_errors, [])
@@ -73,11 +76,7 @@ class GuiTests(unittest.TestCase):
         return paths
 
     def assert_layout(self) -> None:
-        metrics = layout_metrics(self.app)
-        self.assertTrue(metrics["output_controls_always_visible"])
-        self.assertTrue(metrics["placeholder_fits"])
-        self.assertTrue(all(c["visible"] and c["within_client"] for c in metrics["controls"].values()), metrics)
-        self.assertTrue(all(metrics["button_text_fits"].values()), metrics["button_text_fits"])
+        assert_hidden_structure(self, self.app)
 
     def test_clean_launch_and_minimum_layout(self) -> None:
         self.assertEqual(self.root.title(), "素材id命名工具")
@@ -87,7 +86,7 @@ class GuiTests(unittest.TestCase):
         self.root.geometry("1160x660")
         self.root.update()
         self.assert_layout()
-        self.assertEqual(self.app.rail.winfo_width(), 304)
+        self.assertEqual(int(self.app.rail.cget("width")), 304)
 
     def test_execute_button_readable_in_all_enable_states(self) -> None:
         self.assertEqual(self.app.execute_button.cget("bg"), "#E2E8F0")
@@ -127,15 +126,17 @@ class GuiTests(unittest.TestCase):
         self.app.close()
         os.environ["VIDEO_ID_UI_SCALE"] = "1.5"
         self.root = tk.Tk()
+        self.root.withdraw()
         with patch("app.gui.desktop_work_area", return_value=((0, 0, 1920, 1040), (24, 58))):
             self.app = Workbench(self.root)
         self.app.material.set("P")
         self.app.output.set(str(self.folder / "output"))
         self.wait_idle()
-        self.assertEqual(self.root.winfo_height(), 966)
+        requested_height = int(self.root.geometry().split("+")[0].split("x")[1])
+        self.assertEqual(requested_height, 966)
         self.assert_layout()
         requested_y = centered_geometry(1.5, (0, 0, 1920, 1040), (24, 58))[3]
-        self.assertLessEqual(requested_y + self.root.winfo_height() + 58, 1040)
+        self.assertLessEqual(requested_y + requested_height + 58, 1040)
         self.assertGreaterEqual(requested_y, 0)
 
     def test_output_always_visible_and_quoted_auto_mode(self) -> None:
@@ -149,12 +150,12 @@ class GuiTests(unittest.TestCase):
         self.app.same.set(True)
         self.wait_idle()
         self.assert_layout()
-        self.assertFalse(self.app.output_modes.winfo_ismapped())
+        self.assertEqual(self.app.output_modes.winfo_manager(), "")
         with patch("app.gui.filedialog.askdirectory", return_value=str(self.folder / "picked")):
             self.app.pick_output()
         self.wait_idle()
         self.assertFalse(self.app.same.get())
-        self.assertTrue(self.app.output_modes.winfo_ismapped())
+        self.assertEqual(self.app.output_modes.winfo_manager(), "pack")
 
     def test_date_platform_and_sku_inline_live_preview(self) -> None:
         self.load("K261201.mp4")
@@ -201,7 +202,8 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(len(self.app.rows), 1)
         self.app.clear_rows()
         self.wait_idle()
-        self.assertTrue(self.app.empty.winfo_ismapped())
+        self.assertEqual(self.app.empty.winfo_manager(), "place")
+        self.assertIn("列表为空", self.app.empty.cget("text"))
 
     def test_copy_execute_undo_ledger_and_open_directory(self) -> None:
         paths = self.load("K261201.mp4", "K261201 (1).mp4")
@@ -253,9 +255,10 @@ class GuiTests(unittest.TestCase):
     def test_paste_is_nonblocking_and_busy_close_is_rejected(self) -> None:
         self.app.toggle_paste()
         self.root.update()
-        self.assertTrue(self.app.paste_panel.winfo_ismapped())
+        self.assertEqual(self.app.paste_panel.winfo_manager(), "pack")
         self.assertIsNone(self.root.grab_current())
         self.app.toggle_paste()
+        self.assertEqual(self.app.paste_panel.winfo_manager(), "")
         self.app._set_busy(True)
         self.app.close()
         self.assertFalse(self.app.closed)
@@ -263,18 +266,22 @@ class GuiTests(unittest.TestCase):
         self.app._set_busy(False)
 
     def test_row_alignment_and_long_name_preview(self) -> None:
-        self.load("A12345678901234567890.mp4")
-        self.app.rows[0].sku = "A12345678901234567890"
+        # 最大合法款号为 20 字符，旧样例 21 字符实际只验证了错误占位文本。
+        self.load("A1234567890123456789.mp4")
+        self.app.rows[0].sku = "A1234567890123456789"
         self.app.schedule_preview()
         self.wait_idle()
         self.root.geometry("1160x660")
         self.root.update()
         view = self.app.row_views[0]
-        self.assertEqual(view["entry"].winfo_x(), self.app.header_labels[2].winfo_x())
-        self.assertEqual(view["target"].winfo_x(), self.app.header_labels[4].winfo_x())
-        self.assertEqual(view["frame"].winfo_height(), 72)
+        # 真实布局处理器可在隐藏窗口上运行；断言其 place 配置而非映射像素。
+        self.app._layout_table()
+        self.assertEqual(view["entry"].place_info()["x"], self.app.header_labels[2].place_info()["x"])
+        self.assertEqual(view["target"].place_info()["x"], self.app.header_labels[4].place_info()["x"])
+        self.assertEqual(int(view["frame"].cget("height")), 72)
         font = __import__("tkinter.font", fromlist=["Font"]).Font(font=view["target"].cget("font"))
-        self.assertLessEqual(font.measure(view["target"].cget("text")), view["target"].winfo_width())
+        self.assertLessEqual(font.measure(view["target"].cget("text")), int(view["target"].place_info()["width"]))
+        self.assertEqual(view["target"].cget("text"), next(iter(self.app.preview.plans.values())).target.name)
 
     def test_125_and_150_percent_minimum_layout(self) -> None:
         self.app.close()
@@ -282,13 +289,13 @@ class GuiTests(unittest.TestCase):
             with self.subTest(scale=scale):
                 os.environ["VIDEO_ID_UI_SCALE"] = str(scale)
                 self.root = tk.Tk()
+                self.root.withdraw()
                 self.app = Workbench(self.root)
                 self.root.geometry(f"{round(1160 * scale)}x{round(660 * scale)}")
                 self.root.update()
                 self.assert_layout()
-                self.assertGreaterEqual(self.app.invert_button.winfo_x() -
-                                        self.app.all_check.winfo_x() - self.app.all_check.winfo_width(),
-                                        self.app.p(6))
+                self.assertEqual(self.app.invert_button.pack_info()["padx"],
+                                 (self.app.p(6), self.app.p(10)))
                 self.app.output.set(str(self.folder / "output"))
                 self.wait_idle()
                 self.assert_layout()
@@ -304,6 +311,10 @@ class ControllerTests(unittest.TestCase):
 
 
 class WindowGeometryTests(unittest.TestCase):
+    @unittest.skip("隐藏 Tk 不验证最终像素裁切/占位文字容纳；正式前端布局改由 Edge 无头验收，禁止映射桌面窗")
+    def test_rendered_pixel_bounds_require_headless_frontend_acceptance(self) -> None:
+        """明确保留已退出本套件的映射像素验收边界，不冒充同等覆盖。"""
+
     def test_centered_on_offset_work_area(self) -> None:
         for scale in (1, 1.25, 1.5):
             area, chrome = (48, 32, 2400, 1440), (16, 39)

@@ -1,18 +1,19 @@
 """安全执行及可逆撤销；核心层不依赖 UI。
 
 进度回调接收 (已完成数, 总数, 记录)。回调异常单独记录，不中断文件操作。
-历史流水号只增不减，撤销也不回收已经发出的 ID。
+发号只依据目标目录及本批序列；本机历史仅为可失败的审计副本。
 """
 
 import errno
 import os
 import shutil
 import tempfile
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
 
-from .naming import PlannedAction, directory_max, sequence_name
+from .naming import PlannedAction, batch_directory_snapshot, sequence_name, invalidate_directory_cache
 from .parser import assert_no_nested, normalized_path, validate_source
 from .folder_ops import copy_folder, folder_fingerprint, folder_manifest, move_folder
 from .storage import atomic_json, history_lock, load_history, state_path
@@ -56,6 +57,7 @@ class BatchResult:
 
 
 ProgressCallback = Callable[[int, int, BatchActionRecord], None]
+_execution_lock = threading.RLock()
 
 
 def _fingerprint(path: Path) -> tuple[int, int] | str:
@@ -136,7 +138,9 @@ def _notify(callback: ProgressCallback | None, index: int, total: int,
         try:
             callback(index, total, record)
         except Exception as exc:
-            result.errors.append(f"进度回调失败：{exc}")
+            message = f"进度回调失败：{exc}"
+            if message not in result.errors:
+                result.errors.append(message)
 
 
 def execute_batch(plans: Iterable[PlannedAction], *,
@@ -153,8 +157,17 @@ def execute_batch(plans: Iterable[PlannedAction], *,
                 raise ValueError("输出目录不能位于本批任一输入套图内部")
     result = BatchResult()
     history_file = state_path("history", history_path)
-    with history_lock(history_file):
-        history = load_history(history_file)
+    with _execution_lock:
+        history = {}
+        affected = {normalized_path(path): path for plan in actions
+                    if not plan.already_standard and plan.operation != "skip"
+                    for path in (plan.source.parent, plan.target.parent)}
+        invalidate_directory_cache(*affected.values())
+        snapshots, counters = {}, {}
+        # 强制刷新每个实际输出目录一次，所有前缀共用整目录快照。
+        for plan in actions:
+            if not plan.already_standard and plan.operation != "skip":
+                batch_directory_snapshot(plan.target.parent, snapshots)
         for index, plan in enumerate(actions, 1):
             record = BatchActionRecord(
                 plan.source, plan.target, plan.operation, plan.target.stem,
@@ -163,6 +176,7 @@ def execute_batch(plans: Iterable[PlannedAction], *,
                 sequence=plan.sequence, target_kind=plan.target_kind, material=plan.material,
             )
             result.records.append(record)
+            _notify(progress, index - 1, len(actions), record, result)
             try:
                 if plan.already_standard or plan.operation == "skip":
                     record.status = "skipped"
@@ -177,8 +191,10 @@ def execute_batch(plans: Iterable[PlannedAction], *,
                     if plan.target_kind == "image_folder":
                         folder_manifest(plan.source)
                     plan.target.parent.mkdir(parents=True, exist_ok=True)
-                    number = max(plan.sequence, history.get(plan.key, 0) + 1,
-                                 directory_max(plan.target.parent, plan.key) + 1)
+                    counter_key = (normalized_path(plan.target.parent), plan.key)
+                    used = snapshots[counter_key[0]].for_key(plan.key).maximum
+                    number = max(plan.sequence,
+                                 counters.get(counter_key, used) + 1)
                     while True:
                         target = plan.target.parent / sequence_name(plan.key, number, "" if plan.target_kind == "image_folder" else plan.source.suffix)
                         record.target, record.video_id, record.sequence = target, target.name if plan.target_kind == "image_folder" else target.stem, number
@@ -196,6 +212,7 @@ def execute_batch(plans: Iterable[PlannedAction], *,
                                 _rename_no_replace(plan.source, target)
                             else:
                                 _move_no_replace(plan.source, target)
+                            counters[counter_key] = number
                             break
                         except FileExistsError:
                             number += 1
@@ -209,10 +226,16 @@ def execute_batch(plans: Iterable[PlannedAction], *,
             except Exception as exc:
                 record.status, record.error = "failed", str(exc)
             _notify(progress, index, len(actions), record, result)
+        invalidate_directory_cache(*affected.values())
         try:
-            atomic_json(history_file, history)
-        except OSError as exc:
-            result.errors.append(f"文件操作已结束，但历史保存失败，请保留本批记录并暂停继续发号：{exc}")
+            # 审计在文件操作之后单独尝试；写入/锁失败不得阻断后续发号。
+            with history_lock(history_file):
+                audit = load_history(history_file)
+                for key, number in history.items():
+                    audit[key] = max(audit.get(key, 0), number)
+                atomic_json(history_file, audit)
+        except (OSError, RuntimeError) as exc:
+            result.errors.append(f"文件操作已结束，但历史保存失败；台账仍保留，可继续按目标目录发号：{exc}")
     return result
 
 
@@ -225,6 +248,7 @@ def undo_batch(batch: BatchResult, *, progress: ProgressCallback | None = None) 
             sequence=original.sequence, target_kind=original.target_kind, material=original.material,
         )
         result.records.append(record)
+        _notify(progress, index - 1, len(batch.records), record, result)
         try:
             if original.status != "success" or original.undone:
                 record.status, record.error = "skipped", "非成功操作或已撤销"
@@ -270,5 +294,6 @@ def undo_batch(batch: BatchResult, *, progress: ProgressCallback | None = None) 
                 record.status = "success"
         except Exception as exc:
             record.status, record.error = "failed", str(exc)
+        invalidate_directory_cache(original.source.parent, original.target.parent)
         _notify(progress, index, len(batch.records), record, result)
     return result

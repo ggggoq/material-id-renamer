@@ -3,6 +3,7 @@
 import datetime as dt
 import os
 import re
+import ntpath
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -113,10 +114,34 @@ class ImportResult:
     kinds: dict[str, str] = field(default_factory=dict)
 
 
+def split_pasted_paths(text: str) -> list[str]:
+    """先纯字符串拆分及去重，避免把连续粘贴的根路径交给文件系统。"""
+    result, seen = [], set()
+    for line in text.splitlines():
+        # 盘符根与 UNC 根都是新路径起点；单个路径中的空格原样保留。
+        parts = re.split(r'(?=[A-Za-z]:[\\/]|\\\\[^\\/\s]+[\\/])', line)
+        for part in parts:
+            cleaned = part.strip().strip("\"'“”").strip()
+            if not cleaned:
+                continue
+            key = ntpath.normcase(ntpath.normpath(cleaned))
+            if key not in seen:
+                seen.add(key)
+                result.append(cleaned)
+    return result
+
+
 def parse_paths(text: str, recursive: bool = False, target_kind: str = "video_file",
-                scan_children: bool = False) -> ImportResult:
+                scan_children: bool = False, progress=None) -> ImportResult:
     result = ImportResult()
     seen: set[str] = set()
+    scanned = 0
+
+    def report(path):
+        nonlocal scanned
+        scanned += 1
+        if progress:
+            progress(scanned, 0, str(path))
 
     def add(path: Path, explicit_file: bool = False) -> None:
         try:
@@ -134,26 +159,32 @@ def parse_paths(text: str, recursive: bool = False, target_kind: str = "video_fi
             result.videos.append(path.absolute())
             result.kinds[normalized_path(path)] = kind
 
-    for line in text.splitlines():
-        cleaned = line.strip().strip("\"'“”").strip()
-        if not cleaned:
-            continue
+    for cleaned in split_pasted_paths(text):
         path = Path(cleaned)
+        report(path)
         try:
             if path.is_dir():
                 if target_kind == "image_folder":
                     if scan_children:
-                        for item in sorted(path.iterdir()):
+                        children = []
+                        for item in path.iterdir():
+                            report(item)
                             if item.is_dir():
-                                add(item)
+                                children.append(item)
+                        for item in sorted(children):
+                            add(item)
                     else:
                         add(path)
                 else:
                     extensions = VIDEO_EXTENSIONS if target_kind == "video_file" else IMAGE_EXTENSIONS
                     files = path.rglob("*") if recursive else path.glob("*")
-                    for item in sorted(files):
+                    candidates = []
+                    for item in files:
+                        report(item)
                         if item.is_file() and item.suffix.lower() in extensions:
-                            add(item)
+                            candidates.append(item)
+                    for item in sorted(candidates):
+                        add(item)
             elif path.is_file():
                 # 明确粘贴的文件路径按自身类型导入，允许 V/P 混合粘贴。
                 add(path, explicit_file=True)

@@ -3,6 +3,8 @@
 import datetime as dt
 import re
 import os
+import threading
+import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,7 +12,6 @@ from typing import Iterable
 
 from .constants import CHANNELS, METHODS, TARGET_KINDS
 from .parser import STANDARD_RE, assert_no_nested, detect_kind, inspect_video, normalize_sku, normalized_path, validate_source
-from .storage import load_history
 
 
 def normalize_date(value: dt.date | str | None = None) -> dt.date:
@@ -53,9 +54,44 @@ class ScanResult:
         return max(self.current, self.nested)
 
 
-def scan_sequences(directory: Path, key: str, max_depth: int = 3,
-                   max_entries: int = 5000) -> ScanResult:
-    current = nested = visited = 0
+DIRECTORY_CACHE_TTL = 3.0
+_directory_cache = {}
+_directory_cache_lock = threading.RLock()
+
+
+@dataclass(frozen=True)
+class DirectorySnapshot:
+    sequences: dict[str, ScanResult]
+    visited: int
+    limited: bool
+
+    def for_key(self, key: str) -> ScanResult:
+        return self.sequences.get(key.upper(), ScanResult(visited=self.visited, limited=self.limited))
+
+
+def invalidate_directory_cache(*directories) -> None:
+    """只失效受影响的目录及扫描范围覆盖它的父目录。"""
+    changed = [Path(normalized_path(p)) for p in directories if p is not None and str(p)]
+    with _directory_cache_lock:
+        for cache_key in list(_directory_cache):
+            root, depth, _ = cache_key
+            root = Path(root)
+            if any(p == root or (root in p.parents and len(p.relative_to(root).parts) <= depth + 1)
+                   or p in root.parents for p in changed):
+                _directory_cache.pop(cache_key, None)
+
+
+def scan_directory(directory: Path, max_depth: int = 3,
+                   max_entries: int = 5000, *, use_cache: bool = False) -> DirectorySnapshot:
+    """一次遍历收集所有前缀；批内复用不受全局 TTL 是否启用影响。"""
+    cache_key = (normalized_path(directory), max_depth, max_entries)
+    with _directory_cache_lock:
+        cached = _directory_cache.get(cache_key)
+        if use_cache and cached and time.monotonic() - cached[0] < DIRECTORY_CACHE_TTL:
+            return DirectorySnapshot(cached[1], cached[2], cached[3])
+    maxima = {}
+    visited = 0
+    limited = False
     pending = deque([(directory, 0)])
     while pending:
         folder, depth = pending.popleft()
@@ -63,28 +99,49 @@ def scan_sequences(directory: Path, key: str, max_depth: int = 3,
             with os.scandir(folder) as entries:
                 for entry in entries:
                     if visited >= max_entries:
-                        return ScanResult(current, nested, visited, True)
+                        limited = True
+                        pending.clear()
+                        break
                     visited += 1
                     try:
-                        if entry.is_symlink() or entry.is_junction():
+                        if entry.is_symlink() or (hasattr(entry, "is_junction") and entry.is_junction()):
                             continue
                         is_dir = entry.is_dir(follow_symlinks=False)
                         name = entry.name if is_dir else Path(entry.name).stem
                         match = STANDARD_RE.fullmatch(name)
                         if match:
                             found_key = f"{match[1]}-{match[2]}-{match[3]}-{match[4]}{match[5]}"
-                            if found_key.upper() == key.upper():
-                                if depth:
-                                    nested = max(nested, int(match[6]))
-                                else:
-                                    current = max(current, int(match[6]))
+                            counts = maxima.setdefault(found_key.upper(), [0, 0])
+                            bucket = 1 if depth else 0
+                            counts[bucket] = max(counts[bucket], int(match[6]))
                         if is_dir and depth < max_depth and not (match and match[4].upper() == "P"):
                             pending.append((Path(entry.path), depth + 1))
                     except OSError:
                         continue
         except OSError:
             continue
-    return ScanResult(current, nested, visited, False)
+    results = {found: ScanResult(*counts, visited, limited) for found, counts in maxima.items()}
+    with _directory_cache_lock:
+        # 限制长会话缓存占用；不清空其他仍有效目录。
+        now = time.monotonic()
+        for old in list(_directory_cache):
+            if now - _directory_cache[old][0] >= DIRECTORY_CACHE_TTL:
+                _directory_cache.pop(old, None)
+        _directory_cache[cache_key] = (now, results, visited, limited)
+    return DirectorySnapshot(results, visited, limited)
+
+
+def batch_directory_snapshot(directory: Path, snapshots: dict[str, DirectorySnapshot], *,
+                             use_cache: bool = False) -> DirectorySnapshot:
+    key = normalized_path(directory)
+    if key not in snapshots:
+        snapshots[key] = scan_directory(directory, use_cache=use_cache)
+    return snapshots[key]
+
+
+def scan_sequences(directory: Path, key: str, max_depth: int = 3,
+                   max_entries: int = 5000, *, use_cache: bool = False) -> ScanResult:
+    return scan_directory(directory, max_depth, max_entries, use_cache=use_cache).for_key(key)
 
 
 def directory_max(directory: Path, key: str) -> int:
@@ -119,6 +176,8 @@ def plan_batch(
     method: str, date: dt.date | str | None = None,
     same_as_input: bool = True, output_dir: str | Path | None = None,
     operation: str = "copy", history_path: str | Path | None = None,
+    directory_cache: bool = False,
+    directory_snapshots: dict[str, DirectorySnapshot] | None = None,
 ) -> list[PlannedAction]:
     channel, method = code(channel, CHANNELS), code(method, METHODS)
     day = normalize_date(date)
@@ -126,8 +185,8 @@ def plan_batch(
         raise ValueError("异目录操作必须为 copy 或 move")
     if not same_as_input and (output_dir is None or not str(output_dir).strip()):
         raise ValueError("请选择自定义输出目录")
-    history = load_history(history_path)
-    counters: dict[str, int] = {}
+    counters: dict[tuple[str, str], int] = {}
+    snapshots = directory_snapshots if directory_snapshots is not None else {}
     seen: set[str] = set()
     plans: list[PlannedAction] = []
     requests = [item if isinstance(item, VideoRequest) else VideoRequest(item) for item in videos]
@@ -167,8 +226,10 @@ def plan_batch(
         if op == "move" and normalized_path(directory) == normalized_path(source.parent):
             op = "rename"
         key = f"{sku}-{channel}-{day:%y%m%d}-{material}{method}"
-        number = max(counters.get(key, 0), history.get(key, 0), directory_max(directory, key)) + 1
-        counters[key] = number
+        used = batch_directory_snapshot(directory, snapshots, use_cache=directory_cache).for_key(key).maximum
+        counter_key = (normalized_path(directory), key)
+        number = max(counters.get(counter_key, 0), used) + 1
+        counters[counter_key] = number
         target = directory / sequence_name(key, number, "" if kind == "image_folder" else source.suffix)
         plans.append(PlannedAction(source, target, op, sku, channel, day, method, number, key, False, kind, material))
     return plans

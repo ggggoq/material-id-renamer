@@ -8,6 +8,9 @@ from types import SimpleNamespace
 
 
 def native_evidence(window, capture: Path | None):
+    import os
+    if capture and os.environ.get("VIDEO_ID_HIDDEN") == "1":
+        raise RuntimeError("静默验收禁止桌面截图，请使用无头浏览器截图")
     from ctypes import wintypes as wt
     from .diagnostics import window_icon_metrics
     # 复用经过交付验证的 GDI 捕获，适配 WinForms 真实顶层句柄。
@@ -21,6 +24,10 @@ def native_evidence(window, capture: Path | None):
                            winfo_height=lambda: rect.bottom)
     adapter = SimpleNamespace(root=root)
     evidence = window_icon_metrics(adapter)
+    user.IsWindowVisible.argtypes = [wt.HWND]
+    evidence["native_visible"] = bool(user.IsWindowVisible(hwnd))
+    if os.environ.get("VIDEO_ID_HIDDEN") == "1" and evidence["native_visible"]:
+        raise RuntimeError("静默验收窗口意外可见，拒绝继续")
     if capture:
         # WebView2 GPU 合成层不会出现在 GetWindowDC/PrintWindow 中，必须截真实桌面。
         from System.Drawing import Bitmap, Graphics, Point, Size
@@ -151,3 +158,101 @@ def exercise_ui(window):
         time.sleep(.2)
         results.append(dict(update_dialog=True, empty_repo_feedback=bool(js("document.getElementById('updBody').innerText"))))
     return results
+
+
+def stress_ui(window, api, evidence_dir):
+    """隔离素材慢 I/O 压测；只对本次自测 HWND 探活，不触碰用户窗口。"""
+    import threading
+    from unittest.mock import patch
+    from ctypes import wintypes as wt
+    from . import executor
+
+    user = ctypes.windll.user32
+    send = user.SendMessageTimeoutW
+    send.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM,
+                     wt.UINT, wt.UINT, ctypes.POINTER(ctypes.c_size_t)]
+    send.restype = wt.LPARAM
+    hwnd = int(window.native.Handle.ToInt64())
+    samples, failures, visible_samples = [], [], []
+    stop = threading.Event()
+
+    def probe():
+        while not stop.is_set():
+            output = ctypes.c_size_t()
+            start = time.perf_counter()
+            ok = send(hwnd, 0, 0, 0, 2, 500, ctypes.byref(output))
+            elapsed = (time.perf_counter() - start) * 1000
+            samples.append(elapsed)
+            visible_samples.append(bool(user.IsWindowVisible(hwnd)))
+            if not ok:
+                failures.append(elapsed)
+            stop.wait(.05)
+
+    def wait_idle(timeout=45):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            state = api.call("state")["state"]
+            if not state["busy"]:
+                return state
+            time.sleep(.05)
+        raise TimeoutError("后台压测作业超时")
+
+    with tempfile.TemporaryDirectory(prefix="material-stress-") as raw:
+        folder = Path(raw)
+        for n in range(40):
+            (folder / f"M261201_sample{n:02d}.mp4").write_bytes(b"synthetic-video")
+        wait_idle()
+        api.call("clear")
+        wait_idle()
+        api.call("settings", {"same_as_input": True, "material": "V", "operation": "copy"})
+        wait_idle()
+        api.call("import", {"text": str(folder)})
+        imported = wait_idle()
+        if len(imported["rows"]) != 40:
+            raise AssertionError("隔离压测未导入40项")
+        # 隐藏原生窗口只测真实执行链与消息泵；前端逐项DOM另由无头浏览器验收。
+        original = executor._rename_no_replace
+
+        def slow(source, target):
+            time.sleep(.16)
+            return original(source, target)
+
+        monitor = threading.Thread(target=probe, daemon=True)
+        monitor.start()
+        try:
+            with patch.object(executor, "_rename_no_replace", slow):
+                started = api.call("execute")
+                if not started["ok"]:
+                    raise AssertionError(started["message"])
+                deadline = time.monotonic() + 15
+                seen, captured = [], False
+                while time.monotonic() < deadline:
+                    status = api.call("state")["state"]
+                    progress = status.get("progress", {})
+                    seen.append(progress.copy())
+                    if status["busy"] and 5 <= progress.get("done", 0) <= 30 and not captured:
+                        # 截图由无头浏览器生成；真实窗口仅隐藏探活。
+                        captured = True
+                    if not status["busy"] and progress.get("done", 0) >= 40:
+                        break
+                    time.sleep(.06)
+                final = wait_idle()
+                if not captured or final["ledger_count"] != 40:
+                    raise AssertionError("压测没有完成真实40项执行或缺少中途截图")
+                api.call("undo")
+                undone = wait_idle()
+                if undone["ledger_count"] != 0 or not all(
+                        (folder / f"M261201_sample{n:02d}.mp4").exists() for n in range(40)):
+                    raise AssertionError("完整执行后撤销未恢复40个原件")
+        finally:
+            stop.set()
+            monitor.join(2)
+        result = dict(count=40, hung_count=len(failures),
+                      max_response_ms=max(samples, default=0), probe_count=len(samples),
+                      progress_samples=seen, completed=final["ledger_count"],
+                      undo_restored=True,
+                      visible_window_count=sum(visible_samples),
+                      slow_io_seconds=.16)
+        if failures or result["max_response_ms"] >= 200 or result["visible_window_count"]:
+            raise AssertionError(f"消息泵响应未达标：{result['hung_count']} / {result['max_response_ms']}")
+        return result

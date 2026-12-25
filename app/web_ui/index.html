@@ -64,6 +64,16 @@
   </div>
 </div>
 
+<!-- 执行进度 · 错误明细（非模态浮层，贴在进度卡上方） -->
+<div class="err-pop hidden" id="errPop" role="dialog" aria-modal="false" aria-labelledby="errPopTitle">
+  <div class="err-pop-head">
+    <h4 id="errPopTitle">错误明细<span class="err-pop-count mono" id="errPopCount">0</span></h4>
+    <button class="err-pop-btn" type="button" id="btnErrCopy">复制</button>
+    <button class="toast-x" type="button" id="btnErrClose" aria-label="关闭错误明细">×</button>
+  </div>
+  <ol class="err-pop-list" id="errPopList"></ol>
+</div>
+
 <!-- 提示条 -->
 <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 

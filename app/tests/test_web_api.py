@@ -2,6 +2,7 @@
 import datetime as dt
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -26,20 +27,46 @@ class WebAPITests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="web-api-")
         self.root = Path(self.temp.name)
-        self.env = patch.dict(os.environ, VIDEO_ID_DATA_DIR=str(self.root / "state"))
+        self.env = patch.dict(os.environ, {
+            "VIDEO_ID_DATA_DIR": str(self.root / "state"),
+            "VIDEO_ID_CONFIG_PATH": str(self.root / "state" / "config.json"),
+            "VIDEO_ID_HISTORY_PATH": str(self.root / "state" / "history.json"),
+        })
         self.env.start()
         self.api = WebAPI()
+        self.api._queue.join()
+        self.raw_call = self.api.call
+        self.api.call = self.call_and_wait
         self.source = self.root / "AB123456.mp4"
         self.source.write_bytes(b"true-video-fixture")
 
     def tearDown(self):
+        self.api._queue.join()
         self.env.stop()
         self.temp.cleanup()
 
+    def call_and_wait(self, action, payload=None):
+        response = self.raw_call(action, payload)
+        if not response.get("job_id"):
+            return response
+        job_id = response["job_id"]
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            response = self.raw_call("get_job_status", {"job_id": job_id})
+            job = response["job"]
+            if job["status"] in ("completed", "failed"):
+                result = job["result"] or {}
+                return dict(ok=job["status"] == "completed", state=self.raw_call("state")["state"],
+                            message=job["error"] or result.get("message", ""),
+                            details=result.get("details", ""),
+                            **{k: v for k, v in result.items() if k not in ("message", "details")})
+            time.sleep(.005)
+        self.fail("后台任务未按期完成")
+
     def test_clean_start_ignores_saved_directory(self):
-        self.api.settings["output_dir"] = str(self.root)
-        self.api._save()
+        self.api.call("settings", {"output_dir": str(self.root)})
         other = WebAPI()
+        other._queue.join()
         self.assertEqual(other.rows, [])
         self.assertEqual(other.settings["output_dir"], "")
         self.assertEqual(other.settings["date"], dt.date.today().isoformat())
@@ -84,8 +111,7 @@ class WebAPITests(unittest.TestCase):
         self.api.call("import", {"text": str(self.source)})
         self.api.call("settings", {"output_dir": str(self.root / "out")})
         # 精确验证同一执行函数，避免测试依赖线程调度。
-        with patch.object(self.api, "_start", side_effect=lambda label, fn: fn()):
-            result = self.api.call("execute")
+        result = self.api.call("execute")
         self.assertTrue(result["ok"], result)
         self.assertTrue(self.source.exists())
         self.assertEqual(result["state"]["ledger_count"], 1)
@@ -98,8 +124,7 @@ class WebAPITests(unittest.TestCase):
         with patch.object(self.api, "_dialog", return_value=(str(self.root / "ledger.csv"),)):
             self.assertTrue(self.api.call("export")["ok"])
         self.assertTrue((self.root / "ledger.csv").read_bytes().startswith(b"\xef\xbb\xbf"))
-        with patch.object(self.api, "_start", side_effect=lambda label, fn: fn()):
-            self.assertTrue(self.api.call("undo")["ok"])
+        self.assertTrue(self.api.call("undo")["ok"])
         self.assertFalse(target.exists())
         self.assertTrue(self.source.exists())
         self.assertFalse(self.api.rows[0].locked)
@@ -153,7 +178,9 @@ class WebAPITests(unittest.TestCase):
     def test_empty_config_repo_uses_default(self):
         from app.web_api import WebAPI
         with patch("app.web_api.load_config", return_value={"github_repo": ""}):
-            self.assertEqual(WebAPI().github_repo, "ggggoq/material-id-renamer")
+            other = WebAPI()
+            other._queue.join()
+            self.assertEqual(other.github_repo, "ggggoq/material-id-renamer")
 
     def test_same_input_opens_input_not_old_output(self):
         self.api.call("import", {"text": str(self.source)})

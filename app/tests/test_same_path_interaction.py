@@ -47,6 +47,7 @@ class SamePathInteractionTests(unittest.TestCase):
     def launch(self) -> Workbench:
         enable_dpi_awareness()
         self.root = tk.Tk()
+        self.root.withdraw()
         self.app = Workbench(self.root)
         self.root.update()
         return self.app
@@ -57,6 +58,8 @@ class SamePathInteractionTests(unittest.TestCase):
         deadline = time.monotonic() + 12
         while time.monotonic() < deadline:
             self.root.update()
+            self.assertEqual(self.root.state(), "withdrawn", "同路径交互回归必须始终隐藏")
+            self.assertFalse(self.root.winfo_ismapped())
             if not self.app.busy and not self.app.preview_pending:
                 self.root.update()
                 self.assertEqual(self.app.runtime_errors, [])
@@ -198,13 +201,14 @@ class SamePathInteractionTests(unittest.TestCase):
         app = self.launch()
         app.same.set(False)
         app.output.set("")
-        app.quick.set(r"F:\已有快速路径\K261201.mp4")
+        previous_quick = str(self.folder / "previous" / "K261201.mp4")
+        app.quick.set(previous_quick)
 
         app.same_check.invoke()
         self.wait_idle()
 
         self.assertTrue(app.same.get())
-        self.assertEqual(app.quick.get(), r"F:\已有快速路径\K261201.mp4")
+        self.assertEqual(app.quick.get(), previous_quick)
         self.assertEqual(app.rows, [])
         self.assertEqual(app.runtime_errors, [])
         self.assertFalse(app.busy)
@@ -258,9 +262,9 @@ class SamePathInteractionTests(unittest.TestCase):
         app.same.set(True)
         app.quick.set("之前的快速路径")
 
-        app.output_entry.focus_force()
-        self.root.update()
-        app.output_entry.event_generate("<Return>", when="now")
+        # 隐藏窗口不投递键盘事件，也不请求焦点；确认真实绑定后调用同一处理器。
+        self.assertIn("_on_output_return", app.output_entry.bind("<Return>"))
+        self.assertEqual(app._on_output_return(None), "break")
         self.assertTrue(app.busy, "Return 应立即进入导入流程")
         self.wait_idle()
 

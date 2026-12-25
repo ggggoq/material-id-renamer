@@ -12,6 +12,22 @@
   var DETAIL_ACTIONS = new Set(['import', 'choose_import', 'output_enter', 'settings']);
   // 禁用文案（smoke probe 用于留证）
   var FORBIDDEN = ['防撞顺延', '已撤销', '防撞覆盖', '覆盖3层', '再勾选', '自动加入'];
+  // 后台允许在任务进行中继续提交的轻量动作（与 web_api.call 的 light 集合一致）
+  var LIGHT_ACTIONS = new Set(['settings', 'row', 'select', 'batch', 'clear', 'output_enter']);
+  // 进度卡跟踪并留存摘要的耗时动作
+  var TRACK_ACTIONS = new Set(['execute', 'undo', 'import', 'choose_import', 'install_update']);
+  var TRACK_PHASES = new Set(['scan', 'execute', 'undo', 'download']);
+  var ACTION_LABEL = {
+    execute: '执行重命名', undo: '撤销上次操作', import: '导入路径', choose_import: '导入素材',
+    output_enter: '识别地址', choose_output: '选择输出目录', install_update: '下载更新', check_update: '检查更新',
+    export: '导出 CSV', copy_ledger: '复制台账', open_output: '打开目录', open_release: '打开发布页'
+  };
+  var PHASE_LABEL = {
+    queued: '排队中', scan: '扫描中', execute: '执行中', undo: '撤销中', download: '下载中',
+    preview: '更新预览', completed: '已完成', failed: '失败'
+  };
+  var POLL_MS = 120;            // get_job_status 轻量轮询间隔
+  var POLL_FALLBACK_MS = 400;   // 旧后台只能拉全量 state 时放慢
 
   var S = {
     state: null,
@@ -29,6 +45,24 @@
     lastResult: null,
     pollTimer: null,
     polling: false,
+    pollActive: false,
+    pollGen: 0,
+    pollFails: 0,
+    jobRpc: true,          // 后台支持 get_job_status；不支持时回退为 state
+    pendingJobs: [],       // 本前端提交、尚未观测到结束的 job_id（FIFO）
+    jobActions: {},        // job_id -> action
+    jobWaiters: {},        // job_id -> [resolve]
+    idleWaiters: [],       // 轻量任务结束后再发的耗时动作
+    lastJobFailed: false,
+    live: { busy: false, progress: null, action: '', status: '', tracked: false },
+    last: null,            // 上一次耗时任务摘要
+    errOpen: false,
+    sawBusy: false,
+    hiddenIds: new Set(),  // 执行成功、仅视觉移除的行 id（源 normalized id）
+    failMap: {},           // 执行失败行 id -> 原因
+    clearedFail: new Set(),// 用户编辑后已撤掉失败遮罩的 id（本轮执行内不再复活）
+    execStartReady: 0,
+    outEcho: null,         // 已提交的输出地址原文；任务结束后用最终 state 的规范值回显
     dirty: new WeakSet(),
     toastLog: []
   };
@@ -88,11 +122,31 @@
     return pv && pv.api && typeof pv.api.call === 'function' ? pv.api : null;
   }
 
-  // 所有调用串行：guard 在轮到执行时才判断，避免 Enter + change 重复提交
+  // 所有调用串行：guard 在轮到执行时才判断，避免 Enter + change 重复提交；轮询也走同一队列，绝不重叠
+  function enqueue(run) {
+    var p = S.queue.then(run, run);
+    S.queue = p.catch(function () { return null; });
+    return p;
+  }
+
+  // 只取结果，不应用 state、不弹提示：用于运行中的轻量轮询
+  function rawCall(action, payload) {
+    return enqueue(function () {
+      var api = bridge();
+      if (!api) return null;
+      S.calls++;
+      var p;
+      try { p = Promise.resolve(api.call(action, payload || {})); }
+      catch (e) { p = Promise.reject(e); }
+      return p.then(function (res) { return res && typeof res === 'object' ? res : null; }, function () { return null; });
+    });
+  }
+
   function call(action, payload, opts) {
     opts = opts || {};
-    var run = function () {
+    return enqueue(function () {
       if (opts.guard && !opts.guard()) return Promise.resolve(null);
+      clearFailFor(action, payload || {});
       var api = bridge();
       if (!api) {
         if (!opts.silent) toast('error', '未连接到程序后台，请从 EXE 启动后再操作', 'window.pywebview.api.call 不可用');
@@ -112,7 +166,19 @@
         }
         S.lastResult = { action: action, ok: !!res.ok, message: res.message || '' };
         if (Object.prototype.hasOwnProperty.call(res, 'update')) S.update = res.update || null;
+        // 耗时 RPC 立即返回 job_id：登记后由轮询跟踪到结束
+        if (res.ok && res.job_id) {
+          var jid = String(res.job_id);
+          S.jobActions[jid] = action;
+          if (S.pendingJobs.indexOf(jid) < 0) S.pendingJobs.push(jid);
+          if (TRACK_ACTIONS.has(action)) {
+            S.live.action = action;
+            S.live.status = 'queued';
+            S.live.tracked = true;
+          }
+        }
         if (res.state && typeof res.state === 'object') applyState(res.state);
+        else if (res.ok && res.job_id) startPoll();
         if (!opts.silent) {
           if (!res.ok) {
             toast('error', res.message || '操作失败', res.details || '');
@@ -128,37 +194,223 @@
         if (!opts.silent) toast('error', '与后台通信失败（' + action + '）', String((e && (e.stack || e.message)) || e));
         return null;
       });
-    };
-    var p = S.queue.then(run, run);
-    S.queue = p.catch(function () { return null; });
-    return p;
+    });
+  }
+
+  // 等待某次 RPC 启动的 job 结束；旧后台无 job_id 时立即结束
+  function waitJob(res) {
+    if (!res || !res.ok || !res.job_id) return Promise.resolve(null);
+    var jid = String(res.job_id);
+    if (S.pendingJobs.indexOf(jid) < 0) return Promise.resolve(null);
+    return new Promise(function (resolve) {
+      (S.jobWaiters[jid] = S.jobWaiters[jid] || []).push(resolve);
+    });
+  }
+  function resolveJob(jid, job) {
+    var ws = S.jobWaiters[jid];
+    delete S.jobWaiters[jid];
+    if (ws) ws.forEach(function (fn) { try { fn(job || null); } catch (e) { /* ignore */ } });
+  }
+
+  // 任务进行中后台把待预览行标为 pending：沿用上一版预览，避免表格和总览闪烁
+  function mergePending(st, prev) {
+    if (!prev || !Array.isArray(prev.rows) || !Array.isArray(st.rows)) return;
+    var old = new Map();
+    prev.rows.forEach(function (r) { old.set(r.id, r); });
+    st.rows.forEach(function (r) {
+      if (r.status !== 'pending') return;
+      var o = old.get(r.id);
+      if (!o || o.status === 'pending') return;
+      r.status = o.status; r.target = o.target; r.id_text = o.id_text; r.hint = o.hint; r.error = o.error;
+      r.stale = true;
+    });
+  }
+
+  // 轮询返回的轻量 state（无 rows）合并进旧 state；绝不在运行中替换表格数据
+  var LIVE_SKIP = { rows: 1, settings: 1, channels: 1, quick_path: 1, github_repo: 1, version: 1 };
+  function mergeLive(st) {
+    if (!st || !S.state) return;
+    var next = {};
+    Object.keys(S.state).forEach(function (k) { next[k] = S.state[k]; });
+    Object.keys(st).forEach(function (k) { if (!LIVE_SKIP[k]) next[k] = st[k]; });
+    S.state = next;
+    if (next.busy) S.sawBusy = true;
   }
 
   function applyState(st) {
-    var prevBusy = !!(S.state && S.state.busy);
+    var prevBusy = S.sawBusy || !!(S.state && S.state.busy);
+    if (st.busy) { mergePending(st, S.state); S.sawBusy = true; }
     S.state = st;
+    S.live.busy = !!st.busy;
+    if (st.progress && typeof st.progress === 'object') takeProgress(st.progress, null);
+    syncExecMarks(st);
     render();
     syncModals();
-    if (st.busy) startPoll(); else stopPoll();
-    if (prevBusy && !st.busy && st.message) {
-      var msg = String(st.message);
-      var det = String(st.details || '').trim();
-      var tone = /失败\s*[1-9]|错误|异常|无法|Error|Exception/i.test(msg) ? 'error' : (det ? 'warn' : 'ok');
-      toast(tone, msg, det);
+    if (st.busy || S.pendingJobs.length) startPoll(); else stopPoll();
+    if (prevBusy && !st.busy) {
+      if (st.message) {
+        var msg = String(st.message);
+        var det = String(st.details || '').trim();
+        var tone = S.lastJobFailed || /失败\s*[1-9]|错误|异常|无法|Error|Exception/i.test(msg) ? 'error' : (det ? 'warn' : 'ok');
+        toast(tone, msg, det);
+      }
+      S.lastJobFailed = false;
+      S.sawBusy = false;
+      flushIdle();
     }
   }
 
-  // 仅在 busy 期间每 500ms 拉一次 state
+  /* ---------------- 运行中轮询（setTimeout 链，上一次返回后才排下一次） ---------------- */
   function startPoll() {
-    if (S.pollTimer) return;
-    S.pollTimer = setInterval(function () {
-      if (S.polling) return;
-      S.polling = true;
-      call('state', {}, { silent: true }).then(function () { S.polling = false; }, function () { S.polling = false; });
-    }, 500);
+    if (S.pollActive) return;
+    S.pollActive = true;
+    S.pollFails = 0;
+    schedulePoll(S.pollGen, POLL_MS);
   }
   function stopPoll() {
-    if (S.pollTimer) { clearInterval(S.pollTimer); S.pollTimer = null; }
+    S.pollActive = false;
+    S.pollGen++;
+    if (S.pollTimer) { clearTimeout(S.pollTimer); S.pollTimer = null; }
+  }
+  function schedulePoll(gen, ms) {
+    if (!S.pollActive || gen !== S.pollGen) return;
+    if (S.pollTimer) clearTimeout(S.pollTimer);
+    S.pollTimer = setTimeout(function () { S.pollTimer = null; pollOnce(gen); }, ms);
+  }
+  function pollOnce(gen) {
+    if (!S.pollActive || gen !== S.pollGen || S.polling) return;
+    S.polling = true;
+    var jid = S.pendingJobs[0] || '';
+    var useJob = S.jobRpc;
+    rawCall(useJob ? 'get_job_status' : 'state', useJob && jid ? { job_id: jid } : {}).then(function (res) {
+      S.polling = false;
+      if (!S.pollActive || gen !== S.pollGen) return;
+      handlePoll(res, gen, jid, useJob);
+    }, function () {
+      S.polling = false;
+      schedulePoll(gen, POLL_FALLBACK_MS);
+    });
+  }
+
+  function handlePoll(res, gen, jid, useJob) {
+    if (!res) {
+      // 通信抖动：放慢重试；连续失败后停止，等下一次交互重新拉起
+      if (++S.pollFails > 40) {
+        stopPoll();
+        S.pendingJobs.forEach(function (id) { resolveJob(id, null); });
+        S.pendingJobs = [];
+        return;
+      }
+      schedulePoll(gen, POLL_FALLBACK_MS);
+      return;
+    }
+    S.pollFails = 0;
+    var st = res.state && typeof res.state === 'object' ? res.state : null;
+    var job = useJob && res.job && typeof res.job === 'object' ? res.job : null;
+
+    if (!useJob) {
+      // 旧后台：只拿 busy/progress 更新进度卡；空闲时这份就是全量 state
+      if (!st) { schedulePoll(gen, POLL_FALLBACK_MS); return; }
+      if (!st.busy) { stopPoll(); S.pendingJobs.forEach(function (id) { resolveJob(id, null); }); S.pendingJobs = []; applyState(st); return; }
+      S.live.busy = true;
+      takeProgress(st.progress, null);
+      mergeLive(st);
+      patchLive();
+      schedulePoll(gen, POLL_FALLBACK_MS);
+      return;
+    }
+
+    if (job) {
+      takeProgress(job.progress, job);
+      var status = String(job.status || '');
+      if (status === 'completed' || status === 'failed') {
+        var doneId = String(job.job_id || jid);
+        S.pendingJobs = S.pendingJobs.filter(function (id) { return id !== doneId; });
+        finishJob(job);
+        resolveJob(doneId, job);
+      }
+    } else if (jid && res.ok === false) {
+      // 任务已被回收或不存在：不再跟踪它
+      S.pendingJobs = S.pendingJobs.filter(function (id) { return id !== jid; });
+      resolveJob(jid, null);
+    } else if (!st || (res.ok === false && !jid && /不支持|正在进行/.test(String(res.message || '')))) {
+      // 后台尚无 get_job_status：回退为 state 轮询
+      S.jobRpc = false;
+      schedulePoll(gen, POLL_FALLBACK_MS);
+      return;
+    }
+
+    var stillBusy = st ? !!st.busy : true;
+    if (!job && st && st.progress) takeProgress(st.progress, null);
+    if (st) mergeLive(st);
+    S.live.busy = stillBusy || S.pendingJobs.length > 0;
+    patchLive();
+    if (S.pendingJobs.length || stillBusy) { schedulePoll(gen, POLL_MS); return; }
+    // 全部结束：停轮询，再拉一次全量 state 重绘表格
+    stopPoll();
+    call('state', {}, { silent: true });
+  }
+
+  function num(v) { v = +v; return isFinite(v) && v > 0 ? v : 0; }
+  function takeProgress(p, job) {
+    if (!p || typeof p !== 'object') p = {};
+    var errs = p.errors;
+    if (typeof errs === 'string') errs = errs.split(/\r?\n/);
+    if (!Array.isArray(errs)) errs = [];
+    var phase = String(p.phase || '');
+    var action = job && job.action ? String(job.action) : (S.jobActions[p.job_id] || S.live.action || '');
+    S.live.progress = {
+      job_id: String(p.job_id || (job && job.job_id) || ''),
+      label: String(p.label || ''), phase: phase,
+      done: num(p.done), total: num(p.total),
+      current_item: String(p.current_item || ''),
+      succeeded: num(p.succeeded), skipped: num(p.skipped), failed: num(p.failed),
+      completed_ids: arr(p.completed_ids).map(String),
+      failed_items: arr(p.failed_items).filter(function (f) { return f && typeof f === 'object'; }),
+      errors: errs.map(function (e) { return String(e == null ? '' : e).trim(); }).filter(Boolean)
+    };
+    if (job && job.error && S.live.progress.errors.indexOf(String(job.error)) < 0) S.live.progress.errors.push(String(job.error));
+    S.live.action = action;
+    if (job) S.live.status = String(job.status || '');
+    S.live.tracked = TRACK_ACTIONS.has(action) || TRACK_PHASES.has(phase);
+  }
+
+  // 任务结束：耗时任务留存摘要；轻量任务只记录失败以便提示定调
+  function finishJob(job) {
+    var p = S.live.progress || {};
+    var failed = String(job.status) === 'failed';
+    if (failed) S.lastJobFailed = true;
+    var action = String(job.action || '');
+    var tracked = TRACK_ACTIONS.has(action) || S.live.tracked;
+    var empty = !p.done && !p.total && !p.succeeded && !p.skipped && !p.failed && !(p.errors && p.errors.length);
+    // 打开选择框后取消等空任务不覆盖上一次摘要
+    if (!tracked || (empty && !failed)) return;
+    S.last = {
+      action: action, failed: failed,
+      done: p.done, total: p.total, succeeded: p.succeeded, skipped: p.skipped, failed_n: p.failed,
+      errors: (p.errors || []).slice(), at: new Date()
+    };
+  }
+
+  function heavyBusy() {
+    if (!S.state || !S.state.busy) return false;
+    var ids = S.pendingJobs.slice();
+    var pj = S.state.progress && S.state.progress.job_id;
+    if (pj && ids.indexOf(String(pj)) < 0) ids.push(String(pj));
+    if (!ids.length) return true; // 来源不明（如初始 state 即 busy）按耗时处理
+    return ids.some(function (id) { return !LIGHT_ACTIONS.has(S.jobActions[id] || ''); });
+  }
+  // 耗时动作：轻量任务在跑时排队，等它结束再发，避免「任务正在进行」误报
+  function runHeavy(fn) {
+    if (!S.state || !S.state.busy) return Promise.resolve(fn());
+    if (heavyBusy()) { toast('warn', '任务正在进行，请稍候'); return Promise.resolve(null); }
+    return new Promise(function (resolve) { S.idleWaiters.push({ fn: fn, resolve: resolve }); });
+  }
+  function flushIdle() {
+    var list = S.idleWaiters;
+    S.idleWaiters = [];
+    // 只发第一件，避免串发多个耗时任务；其余视为未执行
+    list.forEach(function (w, i) { w.resolve(i === 0 ? w.fn() : null); });
   }
 
   /* ---------------- 就地补丁（保留焦点、光标与滚动位置） ---------------- */
@@ -186,6 +438,8 @@
       return;
     }
     if (document.activeElement === a || S.dirty.has(a)) return;
+    // 输出地址已提交、任务未结束：先保留用户原文，避免闪回旧值
+    if (S.outEcho != null && a.getAttribute('data-act') === 'outdir' && S.state && S.state.busy) return;
     var v = b.getAttribute('value') || '';
     if (a.value !== v) a.value = v;
   }
@@ -247,6 +501,13 @@
     }
     morphChildren(el, holder);
     el.setAttribute('data-busy', st.busy ? '1' : '0');
+    // 任务结束后强制回显后台最终规范值（含聚焦中的输入框）；被拒绝时即回到未改写的旧值
+    if (S.outEcho != null && !st.busy) {
+      var oi = el.querySelector('input[data-act="outdir"]');
+      if (oi && !S.dirty.has(oi)) oi.value = (st.settings && st.settings.output_dir) || '';
+      S.outEcho = null;
+    }
+    if (S.errOpen) renderErrPop();
   }
 
   function renderBoot() {
@@ -262,9 +523,10 @@
   function stats(rows) {
     var c = { ready: 0, error: 0, skip: 0 };
     rows.forEach(function (r) {
+      if (r.completed) return; // 已成功并隐藏的行不计入总览
       if (r.status === 'ready') c.ready++;
       else if (r.status === 'error') c.error++;
-      else c.skip++;
+      else if (r.status !== 'pending') c.skip++;
     });
     return c;
   }
@@ -273,7 +535,8 @@
     var s = st.settings || {};
     var rows = Array.isArray(st.rows) ? st.rows : [];
     var busy = !!st.busy;
-    var D = busy ? ' disabled' : '';
+    var lock = busy && heavyBusy();   // 轻量任务在跑时不锁界面，避免输入框失焦与闪烁
+    var D = lock ? ' disabled' : '';
     var c = stats(rows);
     var total = rows.length;
     var isV = s.material !== 'P';
@@ -283,9 +546,6 @@
     var modeName = same ? '原地重命名' : (op === 'copy' ? '复制输出' : '移动输出');
     var modeReason = same ? '原地重命名' : (op === 'copy' ? '复制到输出目录（保原件）' : '移动到输出目录');
     var btnText = same ? '确认执行重命名 (' + c.ready + ')' : (op === 'copy' ? '确认复制输出 (' + c.ready + ')' : '确认移动输出 (' + c.ready + ')');
-    var prog = st.progress || {};
-    var progNum = fmtProgress(prog);
-    var progText = (prog.label || '处理中') + (progNum ? ' ' + progNum : '…');
     var typeText = kind === 'video_file' ? '视频文件' : kind === 'image_folder' ? '套图文件夹（内部不动）' : '单张图片';
     var hBatch = isV ? '混剪 H' : '混修 H';
     var imp = isV ? ['+ 导入视频', '扫目录视频'] : kind === 'image_folder' ? ['+ 添加图片夹', '扫父目录子夹'] : ['+ 导入单图', '扫目录图片'];
@@ -307,7 +567,7 @@
     // 标题行（原生窗口已有系统标题栏，这里不放假的最小化/关闭按钮）
     html += '<header class="win-chrome">' +
       '<div class="win-chrome-left"><img src="logo.png" alt="" /><span>素材id命名工具</span></div>' +
-      (busy ? '<span class="chrome-busy"><i class="pulse"></i>' + esc(progText) + '</span>' : '<span></span>') +
+      (lock ? '<span class="chrome-busy"><i class="pulse"></i>任务进行中</span>' : '<span></span>') +
       '</header>';
 
     html += '<div class="s1-body">';
@@ -333,22 +593,7 @@
           '<span><i style="background:#34d399"></i>素材(' + (isV ? 'V' : 'P') + ') + 方式(A/S/H) + 流水</span>' +
         '</div>' +
       '</div>' +
-      '<div class="s1-card s1-kpi-card" data-section="kpi">' +
-        '<div class="s1-kpi-head"><span>本批素材状态总览</span><span>共 ' + total + ' 项</span></div>' +
-        '<div class="s1-kpi-nums tabular">' +
-          '<div class="s1-stat ok"><span class="big">' + c.ready + '</span><span class="lbl">就绪可执行</span></div>' +
-          '<div class="s1-stat warn"><span class="big">' + c.error + '</span><span class="lbl">缺款号</span></div>' +
-          '<div class="s1-stat"><span class="big">' + c.skip + '</span><span class="lbl">已跳过</span></div>' +
-        '</div>' +
-        // 冷启动（共 0 项）保留蓝/橙/粉三段示意，有数据时按真实比例
-        '<div class="s1-bar">' +
-          (total === 0
-            ? '<span class="b-ready" style="flex:2"></span><span class="b-miss" style="flex:1"></span><span class="b-skip" style="flex:1"></span>'
-            : (c.ready ? '<span class="b-ready" style="flex:' + c.ready + '"></span>' : '') +
-              (c.error ? '<span class="b-miss" style="flex:' + c.error + '"></span>' : '') +
-              (c.skip ? '<span class="b-skip" style="flex:' + c.skip + '"></span>' : '')) +
-        '</div>' +
-      '</div>' +
+      viewKpi(st) +
     '</div>';
 
     // —— 下半部分
@@ -394,6 +639,7 @@
         '<button type="button" class="soft-btn" data-act="pickout"' + D + '>选择文件夹</button>' +
       '</div>' +
     '</div>';
+    html += viewProgress();
     html += '</div>'; // left-stack
 
     // 右侧主卡
@@ -404,7 +650,7 @@
           '<button type="button" class="chip-act" data-act="imp" data-val="2"' + D + '>' + esc(imp[1]) + '</button>' +
           '<button type="button" class="chip-act" data-act="openpaste"' + D + '>粘贴多行地址</button>' +
         '</div>' +
-        '<button type="button" class="chip-act muted" data-act="clear"' + (busy || !total ? ' disabled' : '') + '>清空列表</button>' +
+        '<button type="button" class="chip-act muted" data-act="clear"' + (lock || !total ? ' disabled' : '') + '>清空列表</button>' +
       '</div>' +
       '<div class="quick-bar">' +
         '<input class="inp" style="flex:1" data-act="quick" value="' + esc(st.quick_path || '') + '" placeholder="快速粘贴路径，回车加入" spellcheck="false" autocomplete="off" aria-label="快速粘贴路径"' + D + ' />' +
@@ -425,19 +671,16 @@
           '<button type="button" class="soft-btn" data-act="bsku" style="padding:5px 10px"' + D + '>批量填款号</button>' +
         '</div>' +
       '</div>' +
-      '<div class="list-wrap">' +
-        (rows.length ? rows.map(function (r) { return viewRow(r, modeReason, busy); }).join('') :
-          '<div class="list-empty">列表为空 · 粘贴路径、选择素材，或勾选「输入地址 = 输出地址」并填写路径</div>') +
-      '</div>' +
+      '<div class="list-wrap">' + viewList(st, rows, modeReason, lock, isV) + '</div>' +
       '<div class="s1-foot">' +
         '<div class="link-bar">' +
           '<button type="button" class="upd-corner' + (hasNew ? ' has-new' : '') + '" data-act="checkupd" title="从 GitHub Releases 检查新版 EXE"><i class="udot"></i>v' + esc(st.version || '') + ' · 检查更新</button>' +
-          '<button type="button" class="link-btn" data-act="undo"' + (busy || !st.can_undo ? ' disabled' : '') + '>↺ 撤销上次操作</button>' +
+          '<button type="button" class="link-btn" data-act="undo"' + (lock || !st.can_undo ? ' disabled' : '') + '>↺ 撤销上次操作</button>' +
           '<button type="button" class="link-btn" data-act="copy"' + D + '>复制台账(贴Excel)' + (st.ledger_count ? '<span class="cnt">' + (+st.ledger_count) + '</span>' : '') + '</button>' +
           '<button type="button" class="link-btn" data-act="export"' + D + '>导出 CSV</button>' +
           '<button type="button" class="link-btn" data-act="opendir"' + D + '>打开目录</button>' +
         '</div>' +
-        '<button type="button" class="cta-primary' + (busy ? ' running' : '') + '" data-act="exec"' + (busy || !c.ready ? ' disabled' : '') + '>' + esc(busy ? progText : btnText) + '</button>' +
+        '<button type="button" class="cta-primary' + (lock ? ' running' : '') + '" data-act="exec"' + (lock || !c.ready ? ' disabled' : '') + '>' + esc(lock ? '处理中…' : btnText) + '</button>' +
       '</div>' +
     '</div>'; // right-card
     html += '</div>'; // main-grid
@@ -452,11 +695,17 @@
     var hLabel = kind === 'video_file' ? '混剪 H' : '混修 H';
     var locked = !!r.locked;
     var dis = locked || busy ? ' disabled' : '';
-    var isErr = r.status === 'error';
+    var fail = failOf(r);
+    var isErr = r.status === 'error' || !!fail;
     var dir = dirName(r.path);
     var hint = String(r.hint || '');
     var idText, idCls, sub, subCls;
-    if (r.status === 'ready') {
+    if (fail) {
+      idText = '执行失败';
+      idCls = 'warn';
+      sub = fail;
+      subCls = 'warn';
+    } else if (r.status === 'ready') {
       idText = baseName(r.target) || r.id_text || '';
       idCls = '';
       sub = hint || modeReason;
@@ -466,6 +715,11 @@
       idCls = 'warn';
       sub = r.error || hint || '请检查此行';
       subCls = 'warn';
+    } else if (r.status === 'pending') {
+      idText = '计算中…';
+      idCls = 'muted';
+      sub = '正在更新预览';
+      subCls = '';
     } else if (locked) {
       idText = r.name;
       idCls = 'muted';
@@ -478,7 +732,7 @@
       subCls = '';
     }
     var methods = [['A', 'AI A'], ['S', '实拍 S'], ['H', hLabel]];
-    return '<div class="row-pill' + (isErr ? ' missing' : '') + (locked ? ' locked' : '') + '" data-key="' + esc(r.id) + '" data-status="' + esc(r.status || '') + '">' +
+    return '<div class="row-pill' + (isErr ? ' missing' : '') + (fail ? ' failed' : '') + (locked ? ' locked' : '') + (r.stale ? ' stale' : '') + '" data-key="' + esc(r.id) + '" data-status="' + esc(r.status || '') + '">' +
       '<input type="checkbox" data-act="sel"' + (r.selected ? ' checked' : '') + dis + ' aria-label="勾选此行" />' +
       '<div class="cell">' +
         '<div class="row-name" title="' + esc(r.path || r.name) + '"><span class="kind-tag ' + kc + '">' + kl + '</span>' + esc(r.name) + '</div>' +
@@ -497,8 +751,353 @@
     '</div>';
   }
 
+  /* ---------------- 执行模式：KPI 切换、成功行定点移除、失败行标红、完成卡 ---------------- */
+  function arr(v) { return Array.isArray(v) ? v : []; }
+  function execRunning() { return isRunning() && S.live.action === 'execute'; }
+  function execView(st) { return !!st && (st.mode === 'execution' || (st.mode !== 'preview' && !!st.busy && S.live.action === 'execute' && S.live.tracked)); }
+  // 累计执行数据：优先 state.execution_summary，其次运行中的 progress
+  function execSource(st) {
+    var es = st && st.execution_summary && typeof st.execution_summary === 'object' ? st.execution_summary : null;
+    var p = S.live.action === 'execute' ? S.live.progress : null;
+    if (es && (es.total || arr(es.completed_ids).length || arr(es.failed_items).length || !p)) return es;
+    return p || es || {};
+  }
+  function execStats(st) {
+    var src = execSource(st);
+    var completed = Math.max(arr(src.completed_ids).length, num(src.succeeded));
+    var failed = Math.max(arr(src.failed_items).length, num(src.failed));
+    var skipped = num(src.skipped);
+    var total = num(src.total);
+    // done 含成功/失败/跳过；待执行严格 = total - done，不采用可能陈旧的 pending_count
+    var done = Math.max(num(src.done), completed + failed + skipped);
+    var running = execRunning() || (!!st.busy && S.live.action === 'execute');
+    var pending;
+    if (!running) pending = 0;                       // 执行结束即为 0
+    else if (total) pending = Math.max(0, total - done);
+    else pending = Math.max(0, S.execStartReady - done);
+    return { pending: pending, completed: completed, failed: failed, skipped: skipped, total: total || (pending + done) };
+  }
+  function completedIds(st) {
+    var ids = arr(execSource(st).completed_ids).slice();
+    var p = execRunning() && S.live.progress ? arr(S.live.progress.completed_ids) : [];
+    p.forEach(function (id) { if (ids.indexOf(id) < 0) ids.push(id); });
+    return ids;
+  }
+  // 失败项：结束后只信 execution_summary；运行中才并入 live.progress；用户已编辑清除的不再复活
+  function failedItems(st) {
+    var list = arr(execSource(st).failed_items).slice();
+    if (execRunning() && S.live.progress) arr(S.live.progress.failed_items).forEach(function (f) { list.push(f); });
+    return list.filter(function (f) { return f && f.id != null && !S.clearedFail.has(String(f.id)); });
+  }
+  function syncExecMarks(st) {
+    if (!execView(st)) { resetExecMarks(); return; }
+    completedIds(st).forEach(function (id) { S.hiddenIds.add(String(id)); });
+    S.failMap = {};
+    failedItems(st).forEach(function (f) { S.failMap[String(f.id)] = String(f.error || '执行失败'); });
+  }
+  // 回到预览模式：清掉全部执行缓存，并把已结束任务的 live 失败/完成列表清空，防止遮罩复活
+  function resetExecMarks() {
+    S.hiddenIds = new Set();
+    S.failMap = {};
+    S.clearedFail = new Set();
+    if (!execRunning() && S.live.progress) { S.live.progress.failed_items = []; S.live.progress.completed_ids = []; }
+  }
+  // 编辑失败行或改设置后，立即撤掉受影响行的失败遮罩，恢复正常预览与可重执行
+  function clearFailFor(action, payload) {
+    if (!execView(S.state)) return;
+    var all = Object.keys(S.failMap);
+    var ids = [];
+    if (action === 'row') {
+      var r = payload && payload.id != null ? findRow(String(payload.id)) : null;
+      if (payload && payload.id != null) ids.push(String(payload.id));
+      if (r && r.original_id != null) ids.push(String(r.original_id));
+    } else if (action === 'batch') {
+      ((S.state && S.state.rows) || []).forEach(function (r) {
+        if (r.selected && !r.locked) { ids.push(String(r.id)); if (r.original_id != null) ids.push(String(r.original_id)); }
+      });
+    } else if (action === 'select' || action === 'settings' || action === 'output_enter' || action === 'choose_output') {
+      ids = all; // 影响全部行的预览
+    } else return;
+    ids.forEach(function (id) { S.clearedFail.add(id); delete S.failMap[id]; });
+  }
+  function failOf(r) {
+    if (!execView(S.state)) return '';
+    return S.failMap[r.id] || (r.original_id != null && S.failMap[r.original_id]) || '';
+  }
+  function rowHidden(r) {
+    return !!r.completed || S.hiddenIds.has(String(r.id)) || (r.original_id != null && S.hiddenIds.has(String(r.original_id)));
+  }
+
+  function viewKpi(st) {
+    var rows = Array.isArray(st.rows) ? st.rows : [];
+    var html = '<div class="s1-card s1-kpi-card" data-section="kpi" data-mode="' + (execView(st) ? 'exec' : 'edit') + '">';
+    if (execView(st)) {
+      var e = execStats(st);
+      html += '<div class="s1-kpi-head"><span>本批素材状态总览</span><span>共 ' + e.total + ' 项</span></div>' +
+        '<div class="s1-kpi-nums tabular">' +
+          '<div class="s1-stat ok"><span class="big">' + e.pending + '</span><span class="lbl">待执行</span></div>' +
+          '<div class="s1-stat done"><span class="big">' + e.completed + '</span><span class="lbl">已完成</span></div>' +
+          (e.failed ? '<div class="s1-stat fail"><span class="big">' + e.failed + '</span><span class="lbl">失败</span></div>' : '') +
+        '</div>' +
+        '<div class="s1-bar">' +
+          (e.pending ? '<span class="b-ready" style="flex:' + e.pending + '"></span>' : '') +
+          (e.completed ? '<span class="b-done" style="flex:' + e.completed + '"></span>' : '') +
+          (e.failed ? '<span class="b-fail" style="flex:' + e.failed + '"></span>' : '') +
+        '</div>';
+    } else {
+      var c = stats(rows), total = rows.filter(function (r) { return !r.completed; }).length;
+      html += '<div class="s1-kpi-head"><span>本批素材状态总览</span><span>共 ' + total + ' 项</span></div>' +
+        '<div class="s1-kpi-nums tabular">' +
+          '<div class="s1-stat ok"><span class="big">' + c.ready + '</span><span class="lbl">就绪可执行</span></div>' +
+          // 缺款号：数字+文字整块可点，跳到第一个缺款号行
+          '<button type="button" class="s1-stat warn kpi-jump" data-act="jumpmiss"' + (c.error ? ' title="定位到第一个缺款号的行"' : ' aria-disabled="true"') + '><span class="big">' + c.error + '</span><span class="lbl">缺款号</span></button>' +
+          '<div class="s1-stat"><span class="big">' + c.skip + '</span><span class="lbl">已跳过</span></div>' +
+        '</div>' +
+        // 冷启动（共 0 项）保留蓝/橙/粉三段示意，有数据时按真实比例
+        '<div class="s1-bar">' +
+          (total === 0
+            ? '<span class="b-ready" style="flex:2"></span><span class="b-miss" style="flex:1"></span><span class="b-skip" style="flex:1"></span>'
+            : (c.ready ? '<span class="b-ready" style="flex:' + c.ready + '"></span>' : '') +
+              (c.error ? '<span class="b-miss" style="flex:' + c.error + '"></span>' : '') +
+              (c.skip ? '<span class="b-skip" style="flex:' + c.skip + '"></span>' : '')) +
+        '</div>';
+    }
+    return html + '</div>';
+  }
+
+  function viewDoneCard(st, isV, centered) {
+    var e = execStats(st);
+    return '<div class="done-card' + (centered ? ' centered' : '') + '" data-key="__done__" role="status">' +
+      '<div class="done-mark" aria-hidden="true"></div>' +
+      '<div class="done-title">' + (isV ? '所有视频已重命名完成，请查收。' : '所有图片已重命名完成，请查收。') + '</div>' +
+      '<div class="done-sub tabular">成功 ' + e.completed + ' 项</div>' +
+      '<button type="button" class="soft-btn done-open" data-act="opendir">打开目录</button>' +
+    '</div>';
+  }
+
+  function viewList(st, rows, modeReason, lock, isV) {
+    if (!execView(st)) {
+      // 预览模式也按 row.completed 隐藏已成功行（后台保留供撤销/台账）
+      var shown = rows.filter(function (r) { return !r.completed; });
+      return shown.length ? shown.map(function (r) { return viewRow(r, modeReason, lock); }).join('') :
+        '<div class="list-empty">列表为空 · 粘贴路径、选择素材，或勾选「输入地址 = 输出地址」并填写路径</div>';
+    }
+    // 执行模式：成功行只从视觉上移除（后台 rows 保留供撤销/打开目录）
+    var visible = rows.filter(function (r) { return !rowHidden(r); });
+    var e = execStats(st);
+    var done = !execRunning() && !st.busy && e.pending === 0 && e.failed === 0 && e.completed > 0;
+    var html = visible.map(function (r) { return viewRow(r, modeReason, lock); }).join('');
+    if (done) return visible.length ? viewDoneCard(st, isV, false) + html : viewDoneCard(st, isV, true);
+    return html;
+  }
+
+  // 轮询时的定点补丁：只动 KPI 卡、进度卡与涉及的行，不重绘表格
+  function patchKpi() {
+    var el = appRoot(), st = S.state;
+    var card = el && st && el.querySelector('[data-section="kpi"]');
+    if (!card) return;
+    var tpl = document.createElement('template');
+    tpl.innerHTML = tidy(viewKpi(st));
+    var nb = tpl.content.firstElementChild;
+    if (nb) morphNode(card, nb);
+  }
+  function rowEl(id) {
+    var list = appRoot().querySelector('.list-wrap');
+    if (!list) return null;
+    for (var n = list.firstElementChild; n; n = n.nextElementSibling) if (n.getAttribute('data-key') === id) return n;
+    return null;
+  }
+  function patchRows() {
+    var st = S.state;
+    if (!execView(st)) return;
+    completedIds(st).forEach(function (raw) {
+      var id = String(raw);
+      if (S.hiddenIds.has(id)) return;
+      S.hiddenIds.add(id);
+      var el = rowEl(id);
+      if (!el || el.classList.contains('row-out')) return;
+      el.style.height = el.offsetHeight + 'px';
+      el.classList.add('row-out');
+      requestAnimationFrame(function () { el.style.height = '0px'; });
+      setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, 260);
+    });
+    failedItems(st).forEach(function (f) {
+      if (!f || f.id == null) return;
+      var id = String(f.id), msg = String(f.error || '执行失败');
+      if (S.failMap[id] === msg) return;
+      S.failMap[id] = msg;
+      var el = rowEl(id);
+      if (!el) return;
+      el.classList.add('missing', 'failed');
+      el.classList.remove('stale');
+      var a = el.querySelector('.new-id'), b = el.querySelector('.new-sub');
+      if (a) { a.textContent = '执行失败'; a.className = 'new-id mono warn'; }
+      if (b) { b.textContent = msg; b.title = msg; b.className = 'new-sub warn'; }
+    });
+  }
+  function patchLive() {
+    patchProgress();
+    patchKpi();
+    patchRows();
+  }
+
+  // 缺款号 KPI：平滑滚到第一个缺款号行，短暂橙色高亮并聚焦款号框；没有时什么也不做
+  function jumpMissing() {
+    var rows = (S.state && S.state.rows) || [];
+    var target = rows.find(function (r) { return r.status === 'error' && !r.sku && !rowHidden(r); }) ||
+      rows.find(function (r) { return r.status === 'error' && !rowHidden(r); });
+    if (!target) return;
+    var el = rowEl(target.id);
+    if (!el) return;
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    el.classList.remove('flash-miss');
+    void el.offsetWidth;
+    el.classList.add('flash-miss');
+    clearTimeout(el._flashT);
+    el._flashT = setTimeout(function () { el.classList.remove('flash-miss'); }, 1400);
+    var inp = el.querySelector('input[data-act="sku"]');
+    if (inp && !inp.disabled) { try { inp.focus({ preventScroll: true }); } catch (e) { inp.focus(); } }
+  }
+
+  /* ---------------- 执行进度卡（运行中只补丁这一张卡，不重绘表格） ---------------- */
+  function normPath(p) { return String(p || '').replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase(); }
+  function hhmm(d) { return pad2(d.getHours()) + ':' + pad2(d.getMinutes()); }
+  function isRunning() {
+    var L = S.live, p = L.progress || {};
+    return !!L.busy && !!L.tracked && L.status !== 'completed' && L.status !== 'failed' &&
+      p.phase !== 'completed' && p.phase !== 'failed';
+  }
+  function currentErrors() {
+    if (isRunning()) return (S.live.progress && S.live.progress.errors) || [];
+    return (S.last && S.last.errors) || [];
+  }
+  // current_item 是当前处理的源路径；执行阶段按列表配出目标名
+  function itemPair(p) {
+    var cur = p.current_item;
+    if (!cur) return null;
+    // 新协议：后台直接给「source.name → target.name」
+    var arrow = cur.split(/\s*(?:→|->)\s*/);
+    if (arrow.length === 2 && arrow[0] && arrow[1]) return { src: baseName(arrow[0]), dst: baseName(arrow[1]), title: cur };
+    var dst = '';
+    if (p.phase === 'execute') {
+      var key = normPath(cur);
+      var rows = (S.state && S.state.rows) || [];
+      for (var i = 0; i < rows.length; i++) {
+        if (normPath(rows[i].path) === key) { dst = rows[i].target || ''; break; }
+      }
+    }
+    return { src: baseName(cur) || cur, dst: dst ? baseName(dst) : '', title: dst ? cur + ' → ' + dst : cur };
+  }
+
+  function viewProgress() {
+    var running = isRunning();
+    var L = S.live, p = L.progress || {}, last = S.last;
+    var tone, phase, count, pct, indet = false, itemHtml, itemTitle = '', ok, skip, fail, errs;
+    if (running) {
+      tone = 'run';
+      phase = PHASE_LABEL[p.phase] || (L.status === 'queued' ? '排队中' : p.phase === 'choose_import' ? '等待选择' : '准备中');
+      count = fmtProgress(p) || (p.done ? (p.phase === 'scan' ? '已扫 ' : '') + p.done : '');
+      if (p.total) pct = Math.min(100, Math.round(p.done * 1000 / p.total) / 10);
+      else { pct = 0; indet = true; }
+      var pair = itemPair(p);
+      if (pair) {
+        itemTitle = pair.title;
+        itemHtml = '<span class="pi-src">' + esc(pair.src) + '</span>' +
+          (pair.dst ? '<i class="pi-arrow" aria-hidden="true">→</i><span class="pi-dst mono">' + esc(pair.dst) + '</span>' : '');
+      } else {
+        itemHtml = '<span class="pi-muted">' + esc((ACTION_LABEL[L.action] || '处理中') + ' · 请稍候…') + '</span>';
+      }
+      ok = p.succeeded; skip = p.skipped; fail = p.failed; errs = p.errors || [];
+    } else if (last) {
+      var partial = last.failed_n > 0 && last.succeeded > 0;
+      tone = last.failed || (last.failed_n > 0 && !partial) ? 'err' : partial ? 'warn' : 'ok';
+      phase = tone === 'err' ? '失败' : tone === 'warn' ? '部分失败' : '已完成';
+      count = fmtProgress(last);
+      pct = last.total ? Math.min(100, Math.round(last.done * 1000 / last.total) / 10) : (last.failed ? 0 : 100);
+      itemHtml = '<span class="pi-muted">上次 · ' + esc(ACTION_LABEL[last.action] || '任务') + ' · ' + hhmm(last.at) + '</span>';
+      ok = last.succeeded; skip = last.skipped; fail = last.failed_n; errs = last.errors;
+    } else {
+      tone = 'idle'; phase = '空闲'; count = ''; pct = 0;
+      itemHtml = '<span class="pi-muted">暂无任务 · 执行后在这里查看结果</span>';
+      ok = 0; skip = 0; fail = 0; errs = [];
+    }
+    if (!errs.length && S.errOpen) S.errOpen = false;
+    return '<div class="s1-subcard prog-card" data-section="progress" data-tone="' + tone + '">' +
+      '<div class="s1-sec-lbl prog-head">' +
+        '<span class="prog-title"><i class="prog-dot" aria-hidden="true"></i>执行进度<em class="prog-phase">' + esc(phase) + '</em></span>' +
+        '<span class="prog-count mono tabular">' + esc(count) + '</span>' +
+      '</div>' +
+      '<div class="prog-track' + (indet ? ' indet' : '') + '" role="progressbar" aria-label="执行进度" aria-valuemin="0" aria-valuemax="100"' +
+        (indet ? '' : ' aria-valuenow="' + pct + '"') + '><span class="prog-fill" style="width:' + (indet ? 0 : pct) + '%"></span></div>' +
+      '<div class="prog-item" title="' + esc(itemTitle) + '">' + itemHtml + '</div>' +
+      '<div class="prog-sum tabular">' +
+        '<span class="ps ok">成功 <b>' + ok + '</b></span>' +
+        '<span class="ps skip">跳过 <b>' + skip + '</b></span>' +
+        '<span class="ps fail' + (fail ? ' on' : '') + '">失败 <b>' + fail + '</b></span>' +
+        (errs.length ? '<button type="button" class="prog-errbtn" data-act="progerr" aria-controls="errPop" aria-expanded="' + (S.errOpen ? 'true' : 'false') + '">' +
+          (S.errOpen ? '收起错误' : '错误 ' + errs.length + ' 条') + '</button>' : '') +
+      '</div>' +
+    '</div>';
+  }
+
+  function patchProgress() {
+    var el = appRoot();
+    var card = el && el.querySelector('[data-section="progress"]');
+    if (card) {
+      var tpl = document.createElement('template');
+      tpl.innerHTML = tidy(viewProgress());
+      var nb = tpl.content.firstElementChild;
+      if (nb) morphNode(card, nb);
+    }
+    renderErrPop();
+    if (isOpen('updateModal')) renderUpdate();
+  }
+
+  // 错误明细：非模态浮层，贴在进度卡上方，不挡右侧底栏
+  function renderErrPop() {
+    var pop = $('errPop');
+    if (!pop) return;
+    var errs = currentErrors();
+    if (!S.errOpen || !errs.length) { pop.classList.add('hidden'); return; }
+    $('errPopCount').textContent = String(errs.length);
+    var list = $('errPopList');
+    var sig = errs.length + '|' + errs[errs.length - 1];
+    if (list._sig !== sig) {
+      list.innerHTML = errs.map(function (e) { return '<li>' + esc(e) + '</li>'; }).join('');
+      list._sig = sig;
+    }
+    pop.classList.remove('hidden');
+    positionErrPop();
+  }
+  function positionErrPop() {
+    var pop = $('errPop');
+    var card = appRoot().querySelector('[data-section="progress"]');
+    if (!pop || !card || pop.classList.contains('hidden')) return;
+    var r = card.getBoundingClientRect();
+    var vw = window.innerWidth, vh = window.innerHeight;
+    var w = Math.min(Math.max(r.width, 400), vw - r.left - 14);
+    pop.style.left = Math.round(r.left) + 'px';
+    pop.style.width = Math.round(w) + 'px';
+    pop.style.bottom = Math.round(vh - r.top + 8) + 'px';
+    pop.style.maxHeight = Math.max(140, Math.round(r.top - 52)) + 'px';
+  }
+  function toggleErrPop(force) {
+    S.errOpen = typeof force === 'boolean' ? force : !S.errOpen;
+    patchProgress();
+  }
+  function copyErrors() {
+    var text = currentErrors().join('\n');
+    if (!text) return;
+    var done = function () { toast('ok', '错误明细已复制'); };
+    var fail = function () { toast('warn', '复制失败，请在浮层内手动选择文字'); };
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, fail);
+      else fail();
+    } catch (e) { fail(); }
+  }
+
   /* ---------------- 交互 ---------------- */
-  function busyNow() { return !!(S.state && S.state.busy); }
+  function busyNow() { return heavyBusy(); }
 
   function importPayload(which) {
     var s = (S.state && S.state.settings) || {};
@@ -517,7 +1116,7 @@
     var text = inp ? inp.value : '';
     if (!cleanPath(text)) { toast('warn', '请先粘贴路径'); return; }
     if (inp) S.dirty.delete(inp);
-    call('import', { text: text, recursive: false });
+    runHeavy(function () { return call('import', { text: text, recursive: false }); });
   }
 
   function commitBatchSku() {
@@ -555,7 +1154,9 @@
     call('settings', { output_dir: v }, {
       guard: function () {
         S.dirty.delete(input);
-        return cleanPath(v) !== String((S.state && S.state.settings && S.state.settings.output_dir) || '');
+        var send = cleanPath(v) !== String((S.state && S.state.settings && S.state.settings.output_dir) || '');
+        if (send) S.outEcho = v;
+        return send;
       }
     });
   }
@@ -567,7 +1168,9 @@
     if (!st) return;
     var act = b.getAttribute('data-act');
     var val = b.getAttribute('data-val');
-    if (st.busy && act !== 'checkupd') { toast('warn', '任务正在进行，请稍候'); return; }
+    if (act === 'progerr') { toggleErrPop(); return; }
+    if (act === 'jumpmiss') { jumpMissing(); return; }
+    if (heavyBusy() && act !== 'checkupd') { toast('warn', '任务正在进行，请稍候'); return; }
     var s = st.settings || {};
     switch (act) {
       case 'mat': if (s.material !== val) call('settings', { material: val }); break;
@@ -575,8 +1178,8 @@
       case 'ch': if (s.channel !== val) call('settings', { channel: val }); break;
       case 'today': call('settings', { date: todayISO() }); break;
       case 'op': if (s.operation !== val) call('settings', { operation: val }); break;
-      case 'pickout': call('choose_output'); break;
-      case 'imp': call('choose_import', importPayload(val)); break;
+      case 'pickout': runHeavy(function () { return call('choose_output'); }); break;
+      case 'imp': runHeavy(function () { return call('choose_import', importPayload(val)); }); break;
       case 'openpaste': openPaste(); break;
       case 'clear': call('clear'); break;
       case 'quickadd': commitQuick(); break;
@@ -593,11 +1196,18 @@
         break;
       }
       case 'checkupd': openUpdate(); break;
-      case 'undo': call('undo'); break;
-      case 'copy': call('copy_ledger'); break;
-      case 'export': call('export'); break;
-      case 'opendir': call('open_output'); break;
-      case 'exec': call('execute'); break;
+      case 'undo': runHeavy(function () { return call('undo'); }); break;
+      case 'copy': runHeavy(function () { return call('copy_ledger'); }); break;
+      case 'export': runHeavy(function () { return call('export'); }); break;
+      case 'opendir': runHeavy(function () { return call('open_output'); }); break;
+      case 'exec':
+        runHeavy(function () {
+          // 新一轮执行：清空上轮视觉标记，记录发起时的就绪数用于待执行初值
+          S.hiddenIds = new Set(); S.failMap = {}; S.clearedFail = new Set();
+          S.execStartReady = stats((S.state && S.state.rows) || []).ready;
+          return call('execute');
+        });
+        break;
       default: break;
     }
   }
@@ -633,7 +1243,7 @@
       case 'outdir': {
         e.preventDefault();
         var v = t.value;
-        call('output_enter', { text: v }, { guard: function () { S.dirty.delete(t); return true; } });
+        call('output_enter', { text: v }, { guard: function () { S.dirty.delete(t); S.outEcho = v; return true; } });
         break;
       }
       default: break;
@@ -665,7 +1275,9 @@
     var rec = $('pasteRecursive');
     var btn = $('btnConfirmPaste');
     btn.disabled = true;
-    call('import', { text: text, recursive: !!(rec && rec.checked && !rec.closest('.hidden')) }).then(function (res) {
+    runHeavy(function () {
+      return call('import', { text: text, recursive: !!(rec && rec.checked && !rec.closest('.hidden')) });
+    }).then(function (res) {
       btn.disabled = false;
       if (res && res.ok) { ta.value = ''; closePaste(); }
     });
@@ -689,10 +1301,21 @@
     S.updChecking = true; S.updError = ''; S.updDetails = '';
     renderUpdate();
     call('check_update', { repo: repo }, { silent: true }).then(function (res) {
+      if (!res || !res.ok) return { res: res, job: null };
+      // 新后台：检查更新是后台任务，结果在 job.result.update
+      return waitJob(res).then(function (job) { return { res: res, job: job }; });
+    }).then(function (r) {
+      var res = r.res, job = r.job;
       S.updChecking = false;
       if (!res) { S.update = null; S.updError = '检查失败：未能连接程序后台'; }
       else if (!res.ok) { S.update = null; S.updError = res.message || '检查失败'; S.updDetails = res.details || ''; }
-      else { S.updError = ''; S.dirty.delete(inp); }
+      else if (job && job.status === 'failed') {
+        S.update = null; S.updError = job.error || '检查失败';
+        S.updDetails = (job.result && job.result.details) || '';
+      } else {
+        if (job && job.result && Object.prototype.hasOwnProperty.call(job.result, 'update')) S.update = job.result.update || null;
+        S.updError = ''; S.dirty.delete(inp);
+      }
       renderUpdate();
       render();
     });
@@ -700,7 +1323,7 @@
   function renderUpdate() {
     var st = S.state || {};
     var u = S.update;
-    var busy = !!st.busy;
+    var busy = heavyBusy();
     $('updCurrent').textContent = '当前 v' + (st.version || '-');
     var html = '';
     if (S.updChecking) {
@@ -719,10 +1342,10 @@
     } else {
       html = '<div class="upd-muted">填写 GitHub 发布仓库（owner/repo）后点「保存并检查」。仓库会被保存，下次打开此窗口会自动检查。</div>';
     }
-    if (busy) {
-      var p = st.progress || {};
-      var pct = p.total ? Math.min(100, Math.round((+p.done || 0) * 100 / p.total)) : 0;
-      html += '<div class="upd-line"><i class="pulse"></i>' + esc((p.label || '处理中') + (fmtProgress(p) ? ' ' + fmtProgress(p) : '…')) + '</div>' +
+    if (busy && S.live.tracked && S.live.progress) {
+      var p = S.live.progress;
+      var pct = p.total ? Math.min(100, Math.round(p.done * 100 / p.total)) : 0;
+      html += '<div class="upd-line"><i class="pulse"></i>' + esc((PHASE_LABEL[p.phase] || '处理中') + (fmtProgress(p) ? ' ' + fmtProgress(p) : '…')) + '</div>' +
         '<div class="upd-prog"><span style="width:' + pct + '%"></span></div>';
     }
     $('updBody').innerHTML = html;
@@ -769,7 +1392,11 @@
       if (e.key !== 'Escape') return;
       if (isOpen('updateModal')) closeUpdate();
       else if (isOpen('pasteModal')) closePaste();
+      else if (S.errOpen) toggleErrPop(false);
     });
+    $('btnErrClose').addEventListener('click', function () { toggleErrPop(false); });
+    $('btnErrCopy').addEventListener('click', copyErrors);
+    window.addEventListener('resize', positionErrPop);
   }
 
   /* ---------------- 提示条 ---------------- */
@@ -838,6 +1465,7 @@
     var sections = {};
     [['header', '.win-chrome'], ['hero', '.s1-hero-id'], ['kpi', '.s1-kpi-card'], ['left_stack', '.s1-left-stack'],
       ['material', '[data-section="material"]'], ['platform', '[data-section="platform"]'], ['output', '[data-section="output"]'],
+      ['progress', '[data-section="progress"]'],
       ['right_card', '.s1-right-card'], ['quick_bar', '.quick-bar'], ['batch_strip', '.batch-strip'], ['list', '.list-wrap'],
       ['foot', '.s1-foot'], ['update_corner', '.upd-corner'], ['cta', '.cta-primary'],
       ['output_input', 'input[data-act="outdir"]'], ['output_pick', 'button[data-act="pickout"]']].forEach(function (p) {
@@ -902,7 +1530,7 @@
     });
 
     var de = document.documentElement;
-    var intentional = /row-name|row-dir|new-id|new-sub|s1-code-val/;
+    var intentional = /row-name|row-dir|new-id|new-sub|s1-code-val|prog-item|pi-src|pi-dst|pi-muted/;
     var clipped = Array.prototype.filter.call(app.querySelectorAll('button, label, span, .s1-sec-lbl, .s1-stat, .chip-act'), function (el) {
       return el.getClientRects().length > 0 && !intentional.test(el.className || '') && !(el.parentElement && intentional.test(el.parentElement.className || '')) && el.scrollWidth > el.clientWidth + 1 && getComputedStyle(el).display !== 'inline';
     }).map(function (el) { return { text: txt(el).slice(0, 40), cls: String(el.className || el.tagName) }; });
@@ -959,6 +1587,20 @@
     };
     var leftStack = app.querySelector('.s1-left-stack');
     var listEl = app.querySelector('.list-wrap');
+    var progEl = app.querySelector('[data-section="progress"]');
+    var lsRect = rectOf(leftStack);
+    var leftCards = ['material', 'platform', 'output', 'progress'].map(function (k) {
+      var r = rectOf(app.querySelector('[data-section="' + k + '"]'));
+      var full = !!r && !!lsRect && inView(r) && r.y >= lsRect.y - 1 && r.bottom <= lsRect.bottom + 1;
+      return { section: k, rect: r, fully_visible: full };
+    });
+    var progress = {
+      present: !!progEl, rect: rectOf(progEl), tone: progEl ? progEl.getAttribute('data-tone') : null,
+      text: txt(progEl), width_matches_output: !!(progEl && outCard) && Math.abs(progEl.getBoundingClientRect().width - outCard.getBoundingClientRect().width) < 1,
+      bg: progEl ? getComputedStyle(progEl).backgroundColor : null, radius: progEl ? getComputedStyle(progEl).borderTopLeftRadius : null,
+      fill_transition: (function () { var f = progEl && progEl.querySelector('.prog-fill'); return f ? getComputedStyle(f).transition : null; })(),
+      live: S.live, last: S.last, polling: S.pollActive, job_rpc: S.jobRpc, pending_jobs: S.pendingJobs.slice(), err_open: S.errOpen
+    };
     var required = {
       ready: !!st && app.getAttribute('data-ready') === '1',
       body: {
@@ -972,9 +1614,20 @@
       update_button: probe(app.querySelector('.upd-corner')),
       execute_button: probe(app.querySelector('.cta-primary')),
       foot: probe(app.querySelector('.s1-foot')),
+      progress_card: progress,
+      left_cards: leftCards,
+      left_cards_all_visible: leftCards.every(function (c) { return c.fully_visible; }),
       forbidden5: forbidden5,
       forbidden5_clean: !Object.keys(forbidden5).some(function (k) { return forbidden5[k]; }),
-      kpi: { ready: kpiNums[0], error: kpiNums[1], skip: kpiNums[2], matches_state: !!c && kpiNums[0] === c.ready && kpiNums[1] === c.error && kpiNums[2] === c.skip },
+      kpi: (function () {
+        if (st && execView(st)) {
+          var e = execStats(st);
+          return { mode: 'exec', pending: kpiNums[0], completed: kpiNums[1], failed: kpiNums[2] || 0,
+            matches_state: kpiNums[0] === e.pending && kpiNums[1] === e.completed && (kpiNums[2] || 0) === e.failed };
+        }
+        return { mode: 'edit', ready: kpiNums[0], error: kpiNums[1], skip: kpiNums[2], matches_state: !!c && kpiNums[0] === c.ready && kpiNums[1] === c.error && kpiNums[2] === c.skip };
+      })(),
+      done_card: probe(app.querySelector('.done-card')),
       scroll: {
         left_stack_scrolls: leftStack ? leftStack.scrollHeight > leftStack.clientHeight + 1 : null,
         list_scrolls: listEl ? listEl.scrollHeight > listEl.clientHeight + 1 : null,
@@ -991,16 +1644,20 @@
       update_button: required.update_button,
       execute_button: required.execute_button,
       foot: required.foot,
+      progress_card: required.progress_card,
+      left_cards: required.left_cards,
+      left_cards_all_visible: required.left_cards_all_visible,
       forbidden5: forbidden5,
       forbidden5_clean: required.forbidden5_clean,
       kpi: required.kpi,
+      done_card: required.done_card,
       scroll: required.scroll,
       ts: new Date().toISOString(),
       viewport: { w: vw, h: vh, dpr: window.devicePixelRatio },
       bridge: { connected: !!bridge(), failed: S.bridgeFailed, error: S.bridgeError, calls: S.calls, last_result: S.lastResult },
       state_summary: st ? {
         rows: (st.rows || []).length, ready: c.ready, error: c.error, skip: c.skip,
-        settings: st.settings, busy: !!st.busy, progress: st.progress, can_undo: !!st.can_undo,
+        settings: st.settings, busy: !!st.busy, progress: st.progress, mode: st.mode || '', execution_summary: st.execution_summary || null, can_undo: !!st.can_undo,
         ledger_count: st.ledger_count, version: st.version, github_repo: st.github_repo
       } : null,
       sections: sections,

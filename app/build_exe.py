@@ -25,7 +25,7 @@ def build_command() -> list[str]:
         sys.executable, "-m", "PyInstaller", "--onefile", "--windowed", "--noconsole",
         "--clean", "--noconfirm", "--workpath", str(work / "work"),
         "--specpath", str(work / "spec"),
-        "--distpath", str(app.parent), "--name", "素材id命名工具",
+        "--distpath", os.environ.get("PYINSTALLER_DIST_DIR", str(app.parent)), "--name", "素材id命名工具",
         "--paths", str(app.parent),
         "--icon", str(app / "assets" / "app_icon.ico"),
         "--add-data", f"{app / 'assets' / 'app_icon.ico'};app/assets",
@@ -46,7 +46,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    target = Path(__file__).resolve().parent.parent / "素材id命名工具.exe"
+    target = Path(os.environ.get("PYINSTALLER_DIST_DIR") or
+                  Path(__file__).resolve().parent.parent) / "素材id命名工具.exe"
     if target.exists():
         # Windows 写共享模式检查；不强杀、不关闭用户窗口。
         import ctypes

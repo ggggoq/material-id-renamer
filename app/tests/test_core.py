@@ -189,7 +189,8 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(record.target.name, "K261201-TM-261222-VA01.mp4")
         self.assertFalse(source.exists())
         self.assertEqual(record.target.read_bytes(), b"test-video-content")
-        self.assertEqual((calls[0][0], calls[0][1]), (1, 1))
+        self.assertEqual((calls[0][0], calls[0][1]), (0, 1))
+        self.assertEqual((calls[-1][0], calls[-1][1]), (1, 1))
         self.assertEqual(undo_batch(result).succeeded, 1)
         self.assertTrue(source.exists())
         self.assertFalse(record.target.exists())
@@ -231,17 +232,17 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(result.skipped, 1)
         self.assertTrue(source.exists())
 
-    def test_directory_history_batch_combined_max(self) -> None:
+    def test_directory_batch_sequence_ignores_audit_history(self) -> None:
         self.video("K261201-TM-261222-VA08.mp4", "output")
         atomic_json(self.history, {"K261201-TM-261222-VA": 12})
         sources = [self.video("K261201 (1).mp4"), self.video("K261201 (2).mov")]
         plans = self.plan(sources, same_as_input=False, output_dir=self.root / "output")
-        self.assertEqual([p.sequence for p in plans], [13, 14])
+        self.assertEqual([p.sequence for p in plans], [9, 10])
         result = self.execute(plans)
         self.assertEqual(result.succeeded, 2)
-        self.assertEqual(load_history(self.history)["K261201-TM-261222-VA"], 14)
+        self.assertEqual(load_history(self.history)["K261201-TM-261222-VA"], 12)
         next_plan = self.plan([sources[0]], same_as_input=False, output_dir=self.root / "other")
-        self.assertEqual(next_plan[0].sequence, 15)
+        self.assertEqual(next_plan[0].sequence, 1)
 
     def test_each_actual_output_directory_scanned(self) -> None:
         a = self.video(folder="a")
@@ -251,14 +252,14 @@ class CoreTests(unittest.TestCase):
         self.assertEqual([p.sequence for p in plans], [1, 26])
         self.assertEqual([p.target.parent for p in plans], [a.parent, b.parent])
 
-    def test_history_continues_after_undo(self) -> None:
+    def test_empty_directory_restarts_after_undo_despite_audit(self) -> None:
         source = self.video()
         result = self.execute(self.plan([source]))
         undo_batch(result)
-        self.assertEqual(self.plan([source])[0].sequence, 2)
+        self.assertEqual(self.plan([source])[0].sequence, 1)
 
     def test_sequence_99_expands_and_999_limit(self) -> None:
-        atomic_json(self.history, {"K261201-TM-261222-VA": 99})
+        self.video("K261201-TM-261222-VA99.mp4")
         source = self.video()
         self.assertEqual(self.plan([source])[0].target.name, "K261201-TM-261222-VA100.mp4")
         self.assertEqual(self.execute(self.plan([source])).succeeded, 1)
@@ -273,12 +274,12 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(result.records[0].sequence, 2)
         self.assertEqual(plans[0].target.read_bytes(), b"external-original")
 
-    def test_history_reloaded_after_preview(self) -> None:
+    def test_changed_audit_after_preview_does_not_change_execution(self) -> None:
         source = self.video()
         plans = self.plan([source])
         atomic_json(self.history, {"K261201-TM-261222-VA": 36})
         result = self.execute(plans)
-        self.assertEqual(result.records[0].sequence, 37)
+        self.assertEqual(result.records[0].sequence, 1)
 
     def test_race_at_actual_rename_retries(self) -> None:
         source = self.video()
@@ -483,8 +484,8 @@ class CoreTests(unittest.TestCase):
 
     def test_history_lock_and_atomic_temp_cleanup(self) -> None:
         with history_lock(self.history):
-            with self.assertRaises(RuntimeError):
-                self.execute([])
+            result = self.execute([])
+            self.assertIn("历史保存失败", result.errors[0])
         self.assertFalse(self.history.with_name("history.json.lock").exists())
         atomic_json(self.history, {"key": 1})
         self.assertEqual(list(self.history.parent.glob("*.tmp")), [])
