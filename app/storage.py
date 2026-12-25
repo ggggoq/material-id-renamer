@@ -26,11 +26,15 @@ def state_path(kind: str, override: str | Path | None = None) -> Path:
     return base / "VideoIDRenamer" / f"{kind}.json"
 
 
-def read_json(path: Path) -> dict[str, Any]:
+def read_json(path: Path, *, strict: bool = False) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
         return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
     except (OSError, ValueError):
+        if strict:
+            raise
         return {}
 
 
@@ -70,8 +74,8 @@ def history_lock(path: Path) -> Iterator[None]:
         lock.unlink()
 
 
-def load_config(path: str | Path | None = None) -> dict[str, Any]:
-    raw = read_json(state_path("config", path))
+def load_config(path: str | Path | None = None, *, strict: bool = False) -> dict[str, Any]:
+    raw = read_json(state_path("config", path), strict=strict)
     result = DEFAULT_CONFIG.copy()
     from .constants import CHANNELS
     if raw.get("channel") in CHANNELS.values():

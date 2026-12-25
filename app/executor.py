@@ -42,6 +42,7 @@ class BatchActionRecord:
 class BatchResult:
     records: list[BatchActionRecord] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    internal_errors: list[Exception] = field(default_factory=list)
 
     @property
     def succeeded(self) -> int:
@@ -138,6 +139,7 @@ def _notify(callback: ProgressCallback | None, index: int, total: int,
         try:
             callback(index, total, record)
         except Exception as exc:
+            result.internal_errors.append(exc)
             message = f"进度回调失败：{exc}"
             if message not in result.errors:
                 result.errors.append(message)
@@ -225,6 +227,8 @@ def execute_batch(plans: Iterable[PlannedAction], *,
                         result.errors.append(f"文件操作成功但无法读取撤销校验信息，禁止自动撤销：{target}：{exc}")
             except Exception as exc:
                 record.status, record.error = "failed", str(exc)
+                if not isinstance(exc, (OSError, ValueError)):
+                    result.internal_errors.append(exc)
             _notify(progress, index, len(actions), record, result)
         invalidate_directory_cache(*affected.values())
         try:
@@ -235,6 +239,7 @@ def execute_batch(plans: Iterable[PlannedAction], *,
                     audit[key] = max(audit.get(key, 0), number)
                 atomic_json(history_file, audit)
         except (OSError, RuntimeError) as exc:
+            result.internal_errors.append(exc)
             result.errors.append(f"文件操作已结束，但历史保存失败；台账仍保留，可继续按目标目录发号：{exc}")
     return result
 
@@ -294,6 +299,8 @@ def undo_batch(batch: BatchResult, *, progress: ProgressCallback | None = None) 
                 record.status = "success"
         except Exception as exc:
             record.status, record.error = "failed", str(exc)
+            if not isinstance(exc, (OSError, ValueError)):
+                result.internal_errors.append(exc)
         invalidate_directory_cache(original.source.parent, original.target.parent)
         _notify(progress, index, len(batch.records), record, result)
     return result

@@ -272,7 +272,8 @@ class AsyncBackendTests(unittest.TestCase):
     def test_job_poll_has_no_rows_and_never_calls_full_snapshot(self):
         completed = self.submit("import", {"text": str(self.source)})
         expected = {"busy", "progress", "mode", "execution_summary", "pending_count",
-                    "completed_count", "message", "details", "can_undo", "ledger_count"}
+                    "completed_count", "message", "details", "can_undo", "ledger_count",
+                    "update", "program_error", "auto_update_running"}
         with patch.object(self.api, "_snapshot", side_effect=AssertionError("轮询不得复制全部行")):
             result = self.api.call("get_job_status", {"job_id": completed["job"]["job_id"]})
             self.assertTrue(result["ok"])

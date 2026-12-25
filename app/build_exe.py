@@ -58,9 +58,15 @@ if __name__ == "__main__":
         create.restype = wintypes.HANDLE
         handle = create(str(target), 0x40000000, 0, None, 3, 0, None)
         if handle == wintypes.HANDLE(-1).value:
-            raise SystemExit("目标 EXE 正被占用，请先由用户关闭后再打包")
-        ctypes.windll.kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-        ctypes.windll.kernel32.CloseHandle(handle)
+            staging = Path(os.environ.get("VIDEO_ID_STAGING_DIR") or
+                           Path(tempfile.gettempdir()) / "v202_staging")
+            staging.mkdir(parents=True, exist_ok=True)
+            os.environ["PYINSTALLER_DIST_DIR"] = str(staging)
+            target = staging / target.name
+            print("根目录 EXE 被占用，完整成品暂存，未关闭或终止任何用户进程。", flush=True)
+        else:
+            ctypes.windll.kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            ctypes.windll.kernel32.CloseHandle(handle)
     command = build_command()
     print(subprocess.list2cmdline(command), flush=True)
     result = subprocess.run(command, creationflags=subprocess.CREATE_NO_WINDOW, check=False,

@@ -89,9 +89,9 @@ def _request(url: str) -> Request:
     )
 
 
-def _open(url: str):
+def _open(url: str, timeout: float = _TIMEOUT):
     try:
-        return urlopen(_request(url), timeout=_TIMEOUT)
+        return urlopen(_request(url), timeout=timeout)
     except HTTPError as exc:
         if exc.code == 404:
             raise RuntimeError(
@@ -107,7 +107,7 @@ def _open(url: str):
         if isinstance(exc, (TimeoutError, socket.timeout)) or isinstance(
             reason, (TimeoutError, socket.timeout)
         ):
-            raise RuntimeError(f"GitHub 网络请求超时（{_TIMEOUT} 秒）。") from exc
+            raise RuntimeError(f"GitHub 网络请求超时（{timeout:g} 秒）。") from exc
         raise RuntimeError(f"连接 GitHub 失败：{reason}") from exc
 
 
@@ -167,6 +167,7 @@ def _release_assets(assets: object) -> tuple[str | None, str | None]:
 def check_update(
     repo: str = DEFAULT_GITHUB_REPO,
     current_version: str = APP_VERSION,
+    timeout: float = _TIMEOUT,
 ) -> dict[str, object]:
     """查询 GitHub latest Release，并返回版本、页面、EXE 与可选校验文件信息。"""
     if not isinstance(repo, str) or not repo.strip():
@@ -178,13 +179,13 @@ def check_update(
 
     api_url = f"https://api.github.com/repos/{repo}/releases/latest"
     try:
-        with _open(api_url) as response:
+        with _open(api_url, timeout=timeout) as response:
             release = json.loads(response.read().decode("utf-8"))
     except RuntimeError:
         raise
     except (UnicodeDecodeError, json.JSONDecodeError, OSError, TimeoutError) as exc:
         if isinstance(exc, (TimeoutError, socket.timeout)):
-            raise RuntimeError(f"读取 GitHub Release 网络超时（{_TIMEOUT} 秒）。") from exc
+            raise RuntimeError(f"读取 GitHub Release 网络超时（{timeout:g} 秒）。") from exc
         raise RuntimeError(f"无法读取 GitHub Release 数据：{exc}") from exc
 
     if not isinstance(release, dict):

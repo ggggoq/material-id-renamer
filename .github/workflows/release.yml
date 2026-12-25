@@ -16,6 +16,8 @@ permissions:
 env:
   PYTHONUTF8: '1'
   PYTHONIOENCODING: 'utf-8'
+  VIDEO_ID_HIDDEN: '1'
+  VIDEO_ID_DISABLE_AUTO_UPDATE: '1'
 
 concurrency:
   group: release-${{ github.ref }}-${{ inputs.tag }}
@@ -61,7 +63,8 @@ jobs:
           "tag=$tag" >> $env:GITHUB_OUTPUT
       - name: 运行稳定无头单元测试（不启动 Tk 或 WebView2）
         run: |
-          python -m unittest -v app.tests.test_core app.tests.test_v2.V2Tests app.tests.test_updater app.tests.test_web_api app.tests.test_async_backend app.tests.test_directory_snapshots
+          $env:VIDEO_ID_DESKTOP_DIR = Join-Path $env:RUNNER_TEMP 'video-id-isolated-desktop'
+          python -B -m unittest -v app.tests.test_core app.tests.test_v2.V2Tests app.tests.test_updater app.tests.test_web_api app.tests.test_async_backend app.tests.test_directory_snapshots app.tests.test_v202
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: 构建单文件与 SHA256
         env:

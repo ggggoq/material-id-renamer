@@ -32,6 +32,13 @@
   var S = {
     state: null,
     update: null,
+    noticeDismissed: false,
+    crash: null,
+    crashHistory: [],
+    crashSeen: {},
+    seenCrashIds: new Set(),
+    frontendErrorSeq: 0,
+    lastJobQuiet: false,
     updChecking: false,
     updError: '',
     updDetails: '',
@@ -133,12 +140,17 @@
   function rawCall(action, payload) {
     return enqueue(function () {
       var api = bridge();
-      if (!api) return null;
+      if (!api) { frontendError('bridge', new Error('程序后台桥接已断开')); return null; }
       S.calls++;
       var p;
       try { p = Promise.resolve(api.call(action, payload || {})); }
       catch (e) { p = Promise.reject(e); }
-      return p.then(function (res) { return res && typeof res === 'object' ? res : null; }, function () { return null; });
+      return p.then(function (res) {
+        if (!res || typeof res !== 'object' || typeof res.ok !== 'boolean') {
+          frontendError('protocol:' + action, new Error('后台响应协议损坏')); return null;
+        }
+        return res;
+      }, function (err) { frontendError('bridge:' + action, err); return null; });
     });
   }
 
@@ -149,7 +161,7 @@
       clearFailFor(action, payload || {});
       var api = bridge();
       if (!api) {
-        if (!opts.silent) toast('error', '未连接到程序后台，请从 EXE 启动后再操作', 'window.pywebview.api.call 不可用');
+        frontendError('bridge:' + action, new Error('程序后台桥接不可用'));
         render();
         return Promise.resolve(null);
       }
@@ -160,11 +172,13 @@
       catch (e) { p = Promise.reject(e); }
       return p.then(function (res) {
         S.pending--;
-        if (!res || typeof res !== 'object') {
-          if (!opts.silent) toast('error', '后台返回格式异常（' + action + '）', safeJson(res));
+        if (!res || typeof res !== 'object' || typeof res.ok !== 'boolean') {
+          frontendError('protocol:' + action, new Error('后台响应协议损坏'));
           return null;
         }
         S.lastResult = { action: action, ok: !!res.ok, message: res.message || '' };
+        if (res.program_error) { S.lastJobQuiet = true; showCrash(res.program_error); }
+        if (action === 'check_update') S.lastJobQuiet = true;
         if (Object.prototype.hasOwnProperty.call(res, 'update')) S.update = res.update || null;
         // 耗时 RPC 立即返回 job_id：登记后由轮询跟踪到结束
         if (res.ok && res.job_id) {
@@ -179,7 +193,7 @@
         }
         if (res.state && typeof res.state === 'object') applyState(res.state);
         else if (res.ok && res.job_id) startPoll();
-        if (!opts.silent) {
+        if (!opts.silent && action !== 'check_update' && !res.program_error) {
           if (!res.ok) {
             toast('error', res.message || '操作失败', res.details || '');
           } else if (res.message && action !== 'state') {
@@ -190,8 +204,8 @@
         return res;
       }, function (e) {
         S.pending--;
+        frontendError('bridge:' + action, e);
         render();
-        if (!opts.silent) toast('error', '与后台通信失败（' + action + '）', String((e && (e.stack || e.message)) || e));
         return null;
       });
     });
@@ -230,6 +244,8 @@
   var LIVE_SKIP = { rows: 1, settings: 1, channels: 1, quick_path: 1, github_repo: 1, version: 1 };
   function mergeLive(st) {
     if (!st || !S.state) return;
+    takeUpdate(st);
+    if (st.program_error) showCrash(st.program_error);
     var next = {};
     Object.keys(S.state).forEach(function (k) { next[k] = S.state[k]; });
     Object.keys(st).forEach(function (k) { if (!LIVE_SKIP[k]) next[k] = st[k]; });
@@ -238,6 +254,8 @@
   }
 
   function applyState(st) {
+    takeUpdate(st);
+    if (st.program_error) showCrash(st.program_error);
     var prevBusy = S.sawBusy || !!(S.state && S.state.busy);
     if (st.busy) { mergePending(st, S.state); S.sawBusy = true; }
     S.state = st;
@@ -248,13 +266,14 @@
     syncModals();
     if (st.busy || S.pendingJobs.length) startPoll(); else stopPoll();
     if (prevBusy && !st.busy) {
-      if (st.message) {
+      if (st.message && !S.updChecking && !S.lastJobQuiet) {
         var msg = String(st.message);
         var det = String(st.details || '').trim();
         var tone = S.lastJobFailed || /失败\s*[1-9]|错误|异常|无法|Error|Exception/i.test(msg) ? 'error' : (det ? 'warn' : 'ok');
         toast(tone, msg, det);
       }
       S.lastJobFailed = false;
+      S.lastJobQuiet = false;
       S.sawBusy = false;
       flushIdle();
     }
@@ -381,6 +400,7 @@
     var failed = String(job.status) === 'failed';
     if (failed) S.lastJobFailed = true;
     var action = String(job.action || '');
+    S.lastJobQuiet = action === 'check_update' || !!job.program_error;
     var tracked = TRACK_ACTIONS.has(action) || S.live.tracked;
     var empty = !p.done && !p.total && !p.succeeded && !p.skipped && !p.failed && !(p.errors && p.errors.length);
     // 打开选择框后取消等空任务不覆盖上一次摘要
@@ -568,6 +588,8 @@
     html += '<header class="win-chrome">' +
       '<div class="win-chrome-left"><img src="logo.png" alt="" /><span>素材id命名工具</span></div>' +
       (lock ? '<span class="chrome-busy"><i class="pulse"></i>任务进行中</span>' : '<span></span>') +
+      (hasNew && !S.noticeDismissed ? '<div class="update-notice" role="status">发现新版本 ' + esc(versionLabel(S.update.version)) +
+        '<button type="button" data-act="checkupd">查看更新</button><button type="button" data-act="dismissupd" aria-label="关闭更新提醒">×</button></div>' : '') +
       '</header>';
 
     html += '<div class="s1-body">';
@@ -674,7 +696,8 @@
       '<div class="list-wrap">' + viewList(st, rows, modeReason, lock, isV) + '</div>' +
       '<div class="s1-foot">' +
         '<div class="link-bar">' +
-          '<button type="button" class="upd-corner' + (hasNew ? ' has-new' : '') + '" data-act="checkupd" title="从 GitHub Releases 检查新版 EXE"><i class="udot"></i>v' + esc(st.version || '') + ' · 检查更新</button>' +
+          '<button type="button" class="upd-corner' + (hasNew ? ' has-new' : '') + '" data-act="checkupd" title="从 GitHub Releases 检查新版 EXE"><i class="udot"></i>' +
+          esc(hasNew ? '发现新版 ' + versionLabel(S.update.version) + ' · 点此更新' : versionLabel(st.version) + ' · 检查更新') + '</button>' +
           '<button type="button" class="link-btn" data-act="undo"' + (lock || !st.can_undo ? ' disabled' : '') + '>↺ 撤销上次操作</button>' +
           '<button type="button" class="link-btn" data-act="copy"' + D + '>复制台账(贴Excel)' + (st.ledger_count ? '<span class="cnt">' + (+st.ledger_count) + '</span>' : '') + '</button>' +
           '<button type="button" class="link-btn" data-act="export"' + D + '>导出 CSV</button>' +
@@ -1170,6 +1193,7 @@
     var val = b.getAttribute('data-val');
     if (act === 'progerr') { toggleErrPop(); return; }
     if (act === 'jumpmiss') { jumpMissing(); return; }
+    if (act === 'dismissupd') { S.noticeDismissed = true; render(); return; }
     if (heavyBusy() && act !== 'checkupd') { toast('warn', '任务正在进行，请稍候'); return; }
     var s = st.settings || {};
     switch (act) {
@@ -1291,6 +1315,82 @@
     setTimeout(function () { inp.focus(); }, 30);
     if (!S.update && !S.updChecking && !S.updError && normRepo(inp.value)) checkUpdate();
   }
+  function versionLabel(v) { return 'v' + String(v || '').replace(/^v+/i, ''); }
+  function takeUpdate(st) {
+    if (st && Object.prototype.hasOwnProperty.call(st, 'update')) S.update = st.update || null;
+  }
+
+  function showCrash(item) {
+    if (!item || !(item.id || item.type || item.error_type || item.message)) return;
+    if (item.id && S.seenCrashIds.has(item.id)) return;
+    if (item.id) S.seenCrashIds.add(item.id);
+    item = Object.assign({}, item);
+    item.type = item.type || item.error_type || 'ProgramError';
+    item.message = item.message || item.type + '（无详细错误消息）';
+    ['message', 'stack', 'source'].forEach(function (key) {
+      item[key] = String(item[key] || '').replace(/((?:token|password|secret|api[_-]?key|authorization)["']?\s*[:=]\s*["']?)(?:Bearer\s+)?[^\s,"'}&]+/gi, '$1[REDACTED]')
+        .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b/g, '[REDACTED]');
+    });
+    var key = item.source + '|' + item.type + '|' + item.message;
+    var now = Date.now(), previous = S.crashSeen[key];
+    if (previous && previous.id === item.id) return;
+    S.crashSeen[key] = { id: item.id, at: now };
+    if (Object.keys(S.crashSeen).length > 100) delete S.crashSeen[Object.keys(S.crashSeen)[0]];
+    S.crashHistory.push(item);
+    if (S.crashHistory.length > 30) S.crashHistory.shift();
+    if (previous && now - previous.at < 5000) return;
+    S.crash = item;
+    $('crashSummary').textContent = String(item.time || '').replace('T', ' ') + ' · ' + item.source + '\n' + item.type + '：' + item.message;
+    $('crashStack').textContent = item.stack || '';
+    $('crashExported').classList.add('hidden');
+    $('btnCrashOpen').classList.add('hidden');
+    $('crashModal').classList.remove('hidden');
+  }
+
+  function frontendError(source, error) {
+    var item = { id: 'js-' + Date.now() + '-' + (++S.frontendErrorSeq), time: new Date().toISOString(), source: source,
+      type: (error && error.name) || 'FrontendError', message: String((error && error.message) || error || '未知前端异常'),
+      stack: String((error && error.stack) || error || '') };
+    showCrash(item);
+    // 不经过主 RPC 队列，桥接失败时不递归报告。
+    var api = bridge();
+    if (api) {
+      try {
+        Promise.resolve(api.call('report_frontend_error', item)).then(function (res) {
+          if (res && res.program_error && res.program_error.id) S.seenCrashIds.add(res.program_error.id);
+        }).catch(function () {});
+      }
+      catch (ignored) {}
+    }
+  }
+
+  function exportCrash() {
+    var api = bridge();
+    function fallback() {
+      var blob = new Blob(['\ufeff素材id命名工具 ' + ((S.state && S.state.version) || '') +
+        '\n桥接不可用，浏览器下载兜底日志\n' + JSON.stringify(S.crashHistory, null, 2)], { type: 'text/plain;charset=utf-8' });
+      var url = URL.createObjectURL(blob), a = document.createElement('a');
+      a.href = url; a.download = '素材id命名工具_错误日志_' + new Date().toISOString().replace(/\D/g, '').slice(0, 14) + '.txt';
+      a.click(); setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+      $('crashExported').textContent = '后台桥接不可用，已使用浏览器下载兜底导出日志（下载位置由浏览器决定）。';
+      $('crashExported').classList.remove('hidden');
+    }
+    if (!api) { fallback(); return; }
+    try {
+      Promise.resolve(api.call('export_error_log', {})).then(function (res) {
+        if (!res || !res.ok || !res.exported) {
+          if (res && res.ok === false) {
+            $('crashExported').textContent = '导出失败：' + (res.message || '请检查桌面写入权限');
+            $('crashExported').classList.remove('hidden');
+          } else fallback();
+          return;
+        }
+        $('crashExported').textContent = '已导出到桌面：' + res.exported.name + '\n' + res.exported.path;
+        $('crashExported').classList.remove('hidden');
+        $('btnCrashOpen').classList.remove('hidden');
+      }, fallback);
+    } catch (ignored) { fallback(); }
+  }
   function closeUpdate() { $('updateModal').classList.add('hidden'); }
   function checkUpdate() {
     var inp = $('updRepo');
@@ -1298,7 +1398,8 @@
     if (!repo) { S.updError = '请先填写 GitHub 发布仓库（owner/repo）'; S.updDetails = ''; renderUpdate(); return; }
     if (busyNow()) { toast('warn', '任务正在进行，请稍候'); return; }
     inp.value = repo;
-    S.updChecking = true; S.updError = ''; S.updDetails = '';
+    S.updChecking = true; S.updError = ''; S.updDetails = ''; S.update = null;
+    render();
     renderUpdate();
     call('check_update', { repo: repo }, { silent: true }).then(function (res) {
       if (!res || !res.ok) return { res: res, job: null };
@@ -1324,7 +1425,7 @@
     var st = S.state || {};
     var u = S.update;
     var busy = heavyBusy();
-    $('updCurrent').textContent = '当前 v' + (st.version || '-');
+    $('updCurrent').textContent = '当前 ' + versionLabel(st.version || '-');
     var html = '';
     if (S.updChecking) {
       html = '<div class="upd-line"><i class="pulse"></i>正在连接 GitHub 检查最新 Release…</div>';
@@ -1333,8 +1434,8 @@
         (S.updDetails ? '<details><summary class="upd-muted">展开详情</summary><pre class="toast-details">' + esc(S.updDetails) + '</pre></details>' : '');
     } else if (u) {
       html = u.available
-        ? '<div class="upd-line">发现新版本 <span class="tag">' + esc(u.version) + '</span></div>'
-        : '<div class="upd-line none">已是最新版本 <span class="tag">' + esc(u.version) + '</span></div>';
+        ? '<div class="upd-line">发现新版本 <span class="tag">' + esc(versionLabel(u.version)) + '</span></div>'
+        : '<div class="upd-line none">已是最新版本 <span class="tag">' + esc(versionLabel(u.version)) + '</span></div>';
       html += u.notes ? '<div class="upd-notes">' + esc(u.notes) + '</div>' : '<div class="upd-muted">该版本未填写更新说明。</div>';
       if (u.available) {
         html += '<div class="upd-muted">点「安装更新」会下载新版 EXE' + (u.sha256_url ? '并校验 SHA256' : '') + '，完成后替换当前程序并重启。</div>';
@@ -1365,6 +1466,13 @@
   }
 
   function bindModals() {
+    $('btnCrashClose').addEventListener('click', function () { $('crashModal').classList.add('hidden'); });
+    $('btnCrashExport').addEventListener('click', exportCrash);
+    $('btnCrashCopy').addEventListener('click', function () {
+      var text = $('crashSummary').textContent;
+      if (navigator.clipboard) navigator.clipboard.writeText(text).catch(function () {});
+    });
+    $('btnCrashOpen').addEventListener('click', function () { call('open_error_location'); });
     $('btnCancelPaste').addEventListener('click', closePaste);
     $('btnConfirmPaste').addEventListener('click', confirmPaste);
     $('pasteTextarea').addEventListener('keydown', function (e) {
@@ -1690,11 +1798,34 @@
         renderBoot();
       } else if (!res.ok && res.message) {
         toast('error', res.message, res.details || '');
+      } else if (res.ok) {
+        setTimeout(function () {
+          // 轻 RPC 立即返回；联网独立守护线程运行，不占主队列、不影响 busy。
+          var api = bridge();
+          if (!api) return;
+          Promise.resolve(api.call('auto_check_update', {})).then(function () {
+            function collect() {
+              var backend = bridge();
+              if (!backend) return;
+              Promise.resolve(backend.call('state', {})).then(function (r) {
+                if (r && r.state) {
+                  takeUpdate(r.state); render(); if (isOpen('updateModal')) renderUpdate();
+                  if (r.state.program_error) showCrash(r.state.program_error);
+                  if (r.state.auto_update_running) setTimeout(collect, 300);
+                }
+              }).catch(function () {});
+            }
+            collect();
+          }).catch(function () {});
+        }, 2000);
       }
     });
   }
 
   function init() {
+    window.addEventListener('programerror', function (e) { showCrash(e.detail); });
+    window.addEventListener('error', function (e) { frontendError('window.onerror', e.error || e.message); });
+    window.addEventListener('unhandledrejection', function (e) { frontendError('window.onunhandledrejection', e.reason); });
     var el = appRoot();
     el.addEventListener('click', onClick);
     el.addEventListener('change', onChange);

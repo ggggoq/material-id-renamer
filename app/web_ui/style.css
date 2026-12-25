@@ -316,6 +316,27 @@ input, textarea { font-family: inherit; }
 .upd-corner:hover:not(:disabled) { border-color: #6366f1; color: #1d4ed8; background: #eef2ff; }
 .upd-corner .udot { width: 6px; height: 6px; border-radius: 99px; background: #10b981; display: inline-block; }
 .upd-corner.has-new .udot { background: #f59e0b; box-shadow: 0 0 0 3px rgba(245,158,11,0.2); }
+.upd-corner.has-new { background: #fffbeb; border-color: #f5c76b; color: #92400e; }
+.upd-corner.has-new .udot { animation: update-glow 1.8s ease-in-out infinite; flex-shrink: 0; }
+@keyframes update-glow { 50% { box-shadow: 0 0 0 5px rgba(245,158,11,0.08); opacity: .65; } }
+.update-notice { display: flex; align-items: center; gap: 12px; font-size: 12px; background: #fffbeb; color: #92400e; padding: 3px 10px; border-radius: 12px; }
+.update-notice button { background: transparent; border: 0; color: #92400e; font-weight: 700; padding: 3px; }
+.crash-card { width: 650px; }
+.crash-kicker { color: #4f46e5; font-size: 12px; font-weight: 700; margin-bottom: 8px; }
+.crash-guide { color: #475569; font-size: 14px; line-height: 1.8; margin: 14px 0; }
+.crash-summary { white-space: pre-wrap; overflow-wrap: anywhere; background: #eef2ff; color: #312e81; border-radius: 14px; padding: 16px; margin-bottom: 14px; font-size: 13px; line-height: 1.8; }
+.crash-card summary { color: #64748b; cursor: pointer; font-size: 12px; }
+.crash-exported { white-space: pre-wrap; overflow-wrap: anywhere; background: #ecfdf5; color: #047857; padding: 12px; border-radius: 12px; margin-top: 14px; font-size: 12px; }
+.crash-actions { flex-wrap: wrap; }
+.s1-foot, .s1-foot .link-bar { flex-wrap: nowrap; white-space: nowrap; }
+@media (max-width: 1180px) {
+  .s1-foot { gap: 6px; }
+  .s1-foot .link-bar { gap: 2px; }
+  .s1-foot .link-btn { font-size: 10px; padding: 3px 2px; }
+  .s1-foot .upd-corner { font-size: 10px; padding: 4px 6px; gap: 4px; }
+  .s1-foot .cta-primary { font-size: 11px; padding: 10px; }
+}
+@media (prefers-reduced-motion: reduce) { .upd-corner.has-new .udot { animation: none; } }
 
 /* ===== 弹窗 ===== */
 .modal-backdrop {

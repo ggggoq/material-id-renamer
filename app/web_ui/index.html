@@ -75,6 +75,22 @@
 </div>
 
 <!-- 提示条 -->
+<div class="modal-backdrop hidden" id="crashModal" role="dialog" aria-modal="true" aria-labelledby="crashTitle">
+  <div class="modal-card crash-card">
+    <div class="crash-kicker">程序诊断 · 请联系维护人员</div>
+    <h3 id="crashTitle">程序运行遇到异常</h3>
+    <p class="crash-guide">这不是素材款号问题，而是程序内部错误。请联系程序维护人员处理，并发送导出的错误日志。</p>
+    <div id="crashSummary" class="crash-summary"></div>
+    <details><summary>查看技术详情</summary><pre id="crashStack" class="toast-details"></pre></details>
+    <div id="crashExported" class="crash-exported hidden"></div>
+    <div class="modal-foot crash-actions">
+      <button class="m-btn" type="button" id="btnCrashClose">关闭</button>
+      <button class="m-btn" type="button" id="btnCrashCopy">复制错误摘要</button>
+      <button class="m-btn hidden" type="button" id="btnCrashOpen">打开桌面位置</button>
+      <button class="m-btn primary" type="button" id="btnCrashExport">导出错误日志到桌面</button>
+    </div>
+  </div>
+</div>
 <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
 <script src="app.js"></script>

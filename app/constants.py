@@ -1,6 +1,6 @@
 """固定业务映射；顺序即界面显示顺序。"""
 
-APP_VERSION = "2.0.1"
+APP_VERSION = "2.0.2"
 
 CHANNELS: dict[str, str] = {
     "天猫": "TM", "私域": "SY", "抖音直播": "DZ", "抖音商品卡": "DS",

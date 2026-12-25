@@ -20,6 +20,7 @@ from .export import export_csv, to_tsv
 from .parser import assert_no_nested, normalized_path, parse_paths
 from .storage import load_config, save_config
 from .updater import DEFAULT_GITHUB_REPO
+from .error_log import ErrorLog
 
 
 class JSBridge:
@@ -59,6 +60,11 @@ class WebAPI:
         self.message = ""
         self.details = ""
         self.update = None
+        self.error_log = ErrorLog()
+        self.program_error = None
+        self._manual_update = False
+        self._auto_started = False
+        self._auto_running = False
         self.history_blocked = False
         self.github_repo = DEFAULT_GITHUB_REPO
         self._queue.put((None, lambda: self._load_config()))
@@ -71,7 +77,7 @@ class WebAPI:
                     completed_ids=[], failed_items=[])
 
     def _load_config(self):
-        self.github_repo = load_config().get("github_repo", "") or DEFAULT_GITHUB_REPO
+        self.github_repo = load_config(strict=True).get("github_repo", "") or DEFAULT_GITHUB_REPO
 
     def _save(self):
         self._dirty_config = True
@@ -105,6 +111,8 @@ class WebAPI:
 
     def _poll_snapshot(self):
         return dict(busy=self.busy, progress=copy.deepcopy(self.progress),
+                    update=copy.deepcopy(self.update), program_error=copy.deepcopy(self.program_error),
+                    auto_update_running=self._auto_running,
                     mode="execution" if self._execution_mode() else "preview",
                     execution_summary=copy.deepcopy(self.execution_summary),
                     pending_count=self._pending_count,
@@ -139,6 +147,20 @@ class WebAPI:
         action = {"start_execute": "execute", "start_add_paths": "import"}.get(action, action)
         with self.lock:
             try:
+                if action == "auto_check_update":
+                    self._auto_check_update()
+                    return dict(ok=True)
+                if action == "report_frontend_error":
+                    self.program_error = self.error_log.record(
+                        payload.get("source", "frontend"), message=payload.get("message", ""),
+                        kind=payload.get("type", "FrontendError"), stack=payload.get("stack", ""),
+                        error_id=payload.get("error_id", payload.get("id")))
+                    return dict(ok=True, program_error=self.program_error)
+                if action == "export_error_log":
+                    return dict(ok=True, exported=self.error_log.export())
+                if action == "open_error_location":
+                    self.error_log.open_export()
+                    return dict(ok=True)
                 if action == "state":
                     return dict(ok=True, state=self._snapshot(), message=self.message, details=self.details)
                 if action == "get_job_status":
@@ -147,6 +169,9 @@ class WebAPI:
                         raise ValueError("任务不存在")
                     return dict(ok=True, job=copy.deepcopy(self._jobs[job_id]), state=self._poll_snapshot())
                 light = {"settings", "row", "select", "batch", "clear", "output_enter"}
+                if action == "check_update":
+                    self._manual_update = True
+                    self.update = None
                 if self.busy and (not self._pending or action not in light or
                                   any(j["status"] in ("queued", "running") and j["action"] not in light
                                       for j in self._jobs.values())):
@@ -160,11 +185,45 @@ class WebAPI:
                 elif action == "import" and "\n" not in payload.get("text", ""):
                     payload["text"] = clean_path(payload.get("text", ""))
                 self._generation += 1
+                self.error_log.trace(action)
                 job_id = self._start(action, lambda: self._dispatch(action, payload))
                 return dict(ok=True, job_id=job_id, state=self._snapshot(), message="", details="")
             except Exception as exc:
-                return dict(ok=False, state=self._poll_snapshot() if action == "get_job_status" else self._snapshot(),
-                            message=str(exc), details=traceback.format_exc())
+                error = None
+                if not isinstance(exc, ValueError) and action != "check_update":
+                    error = self._internal_error(action, exc)
+                try:
+                    state = self._poll_snapshot() if action in ("get_job_status", "state") else self._snapshot()
+                except Exception:
+                    state = None
+                return dict(ok=False, state=state,
+                            message=str(exc), details=traceback.format_exc(), program_error=error)
+
+    def _internal_error(self, source, exc):
+        self.program_error = self.error_log.record(source, exc)
+        return self.program_error
+
+    def _auto_check_update(self):
+        if (os.environ.get("VIDEO_ID_DISABLE_AUTO_UPDATE") == "1" or
+                self._manual_update or self._auto_started):
+            return
+        self._auto_started = True
+        self._auto_running = True
+        def run():
+            try:
+                from .updater import check_update
+                repo = self.github_repo
+                if not repo or self._manual_update:
+                    return
+                info = check_update(repo, timeout=8)
+                with self.lock:
+                    if not self._manual_update:
+                        self.update = info
+            except Exception:
+                pass  # 自动联网的任何失败完全静默，不进入程序异常日志。
+            finally:
+                self._auto_running = False
+        threading.Thread(target=run, daemon=True, name="material-id-auto-update").start()
 
     def _import(self, text, recursive=False, scan_children=False):
         quick_path = clean_path(text) if "\n" not in text else self.quick_path
@@ -326,6 +385,7 @@ class WebAPI:
                 raise ValueError("输出目录不存在")
             os.startfile(folder)
         elif action == "check_update":
+            self.update = None
             from .updater import check_update, DEFAULT_GITHUB_REPO
             import re
             repo = str(p.get("repo", self.github_repo or DEFAULT_GITHUB_REPO)).strip()
@@ -369,8 +429,8 @@ class WebAPI:
             if job_id is None:
                 try:
                     work()
-                except Exception:
-                    pass  # 配置读取失败不影响空白启动。
+                except Exception as exc:
+                    self._internal_error("load_config", exc)
                 self._queue.task_done()
                 continue
             with self.lock:
@@ -381,6 +441,7 @@ class WebAPI:
                 self.message = self.details = ""
                 generation = job["generation"]
             status = "completed"
+            stage = job["action"]
             # 禁止持有 self.lock 做磁盘/网络、对话框或预览工作。
             try:
                 extra = work() or {}
@@ -395,8 +456,10 @@ class WebAPI:
                         settings = Settings(**{k: self.settings[k] for k in
                                              ("channel", "date", "same_as_input", "output_dir", "operation")})
                     if self._dirty_config:
+                        stage = "save_config"
                         save_config({**self.settings, "github_repo": self.github_repo})
                         self._dirty_config = False
+                    stage = "preview"
                     self._phase("preview", "正在更新预览")
                     preview = preview_rows(rows, settings, directory_cache=True)
                     with self.lock:
@@ -407,6 +470,8 @@ class WebAPI:
                     job["result"] = dict(message=self.message, details=self.details, **extra)
             except Exception as exc:
                 with self.lock:
+                    if stage == "save_config" or (stage != "check_update" and not isinstance(exc, ValueError)):
+                        job["program_error"] = self._internal_error(stage, exc)
                     self.message, self.details = str(exc), traceback.format_exc()
                     status, job["error"] = "failed", str(exc)
                     job["progress"]["errors"].append(str(exc))
@@ -477,6 +542,8 @@ class WebAPI:
                                           succeeded=len(previous), skipped=0, failed=0,
                                           completed_ids=list(previous), failed_items=[])
         result = execute_batch(plans, progress=self._progress)
+        for exc in result.internal_errors:
+            self._internal_error("execute", exc)
         with self.lock:
             retained = [record for record in self.last_batch.records
                         if record.status == "success" and not record.undone and
@@ -501,6 +568,8 @@ class WebAPI:
         self.execution_summary = None
         batch = self.last_batch
         result = undo_batch(batch, progress=self._progress)
+        for exc in result.internal_errors:
+            self._internal_error("undo", exc)
         with self.lock:
             for record in batch.records:
                 if record.undone:
